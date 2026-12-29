@@ -192,3 +192,7 @@ Releases are built from the default branch on GitHub, so push first. If a build 
 ## Contributing
 
 Contributions are welcome. Open an [issue](https://github.com/pyrogenous/kilocore/issues) to discuss a change, or send a pull request. CI runs `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test`.
+
+## License
+
+[MIT](LICENSE)
