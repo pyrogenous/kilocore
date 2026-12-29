@@ -46,6 +46,15 @@ icon = "server-icon.png"
 [login]
 # Shown to clients that try to join (login is a later milestone).
 disconnect_message = "&cThis server only answers pings for now."
+
+[update]
+# Look for a newer release on GitHub at startup and then every check_interval_hours
+# (0 = only at startup). A new version is announced in the log; nothing is installed
+# until you stop the server and run `kilocore update`.
+check = true
+check_interval_hours = 24
+# Also consider pre-releases (e.g. 0.3.0-rc.1).
+prereleases = false
 "##;
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +63,8 @@ pub struct Config {
     pub network: Network,
     pub status: Status,
     pub login: Login,
+    #[serde(default)]
+    pub update: Update,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,6 +95,24 @@ pub struct Status {
 #[serde(deny_unknown_fields)]
 pub struct Login {
     pub disconnect_message: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Update {
+    pub check: bool,
+    pub check_interval_hours: u64,
+    pub prereleases: bool,
+}
+
+impl Default for Update {
+    fn default() -> Self {
+        Self {
+            check: true,
+            check_interval_hours: 24,
+            prereleases: false,
+        }
+    }
 }
 
 impl Config {
@@ -120,5 +149,14 @@ mod tests {
         let cfg: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
         assert_eq!(cfg.network.bind, "0.0.0.0:25565");
         assert_eq!(cfg.status.motd, ["KC Powered Minecraft Server"]);
+        assert!(cfg.update.check);
+    }
+
+    #[test]
+    fn update_section_is_optional() {
+        let without: String = DEFAULT_CONFIG.split("[update]").next().unwrap().into();
+        let cfg: Config = toml::from_str(&without).unwrap();
+        assert!(cfg.update.check);
+        assert_eq!(cfg.update.check_interval_hours, 24);
     }
 }

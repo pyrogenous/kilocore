@@ -39,6 +39,10 @@ icon = "server-icon.png"
 
 [login]
 disconnect_message = "&cbench"
+
+[update]
+# No GitHub requests while measuring.
+check = false
 """
 
 

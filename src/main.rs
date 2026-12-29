@@ -3,6 +3,7 @@ mod net;
 mod server;
 mod status;
 mod text;
+mod update;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,8 +19,12 @@ fn main() -> std::process::ExitCode {
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
 
-    let config_path = parse_args();
-    match start(config_path, started) {
+    update::cleanup_previous();
+    let result = match parse_args() {
+        Command::Serve(config_path) => start(config_path, started),
+        Command::Update(opts) => update::run(opts).map_err(|e| e.to_string().into()),
+    };
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!("{e}");
@@ -28,25 +33,63 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-/// `kilocore [--config <path>]` (default `server.toml` in the working directory).
-fn parse_args() -> PathBuf {
-    let mut args = std::env::args().skip(1);
+const USAGE: &str = "\
+usage: kilocore [--config <path>]             run the server (default config: server.toml)
+       kilocore update [--check] [--yes] [--pre]
+                                              install the latest release after asking;
+                                              --check only reports, --yes skips the question,
+                                              --pre includes pre-releases
+       kilocore --version
+log level: KILOCORE_LOG=debug";
+
+enum Command {
+    Serve(PathBuf),
+    Update(update::Options),
+}
+
+fn parse_args() -> Command {
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some("update") {
+        args.next();
+        let mut opts = update::Options {
+            yes: false,
+            check_only: false,
+            prereleases: false,
+        };
+        for a in args {
+            match a.as_str() {
+                "--check" => opts.check_only = true,
+                "-y" | "--yes" => opts.yes = true,
+                "--pre" => opts.prereleases = true,
+                other => usage_error(other),
+            }
+        }
+        return Command::Update(opts);
+    }
     let mut path = PathBuf::from("server.toml");
     while let Some(a) = args.next() {
         match a.as_str() {
-            "-c" | "--config" => {
-                if let Some(p) = args.next() {
-                    path = PathBuf::from(p);
-                }
-            }
-            "-h" | "--help" => {
-                println!("usage: kilocore [--config <path>]   (log level: KILOCORE_LOG=debug)");
+            "-c" | "--config" => match args.next() {
+                Some(p) => path = PathBuf::from(p),
+                None => usage_error("--config needs a path"),
+            },
+            "-V" | "--version" => {
+                println!("kilocore {} ({})", update::VERSION, update::TARGET);
                 std::process::exit(0);
             }
-            other => eprintln!("ignoring unknown argument {other}"),
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            other => usage_error(other),
         }
     }
-    path
+    Command::Serve(path)
+}
+
+fn usage_error(arg: &str) -> ! {
+    eprintln!("unknown argument: {arg}\n{USAGE}");
+    std::process::exit(2);
 }
 
 fn start(config_path: PathBuf, started: Instant) -> Result<(), Box<dyn std::error::Error>> {
@@ -74,12 +117,20 @@ fn start(config_path: PathBuf, started: Instant) -> Result<(), Box<dyn std::erro
         }
     };
 
+    if cfg.update.check {
+        update::spawn_checker(
+            Duration::from_secs(cfg.update.check_interval_hours * 3600),
+            cfg.update.prereleases,
+        );
+    }
+
     runtime.block_on(async move {
         let listener = TcpListener::bind(&cfg.network.bind)
             .await
             .map_err(|e| format!("bind {}: {e}", cfg.network.bind))?;
         tracing::info!(
-            "listening on {} (icon: {}) - ready in {:.1} ms",
+            "kilocore v{} listening on {} (icon: {}) - ready in {:.1} ms",
+            update::VERSION,
             listener.local_addr()?,
             if shared.status.has_icon { "yes" } else { "no" },
             started.elapsed().as_secs_f64() * 1000.0
