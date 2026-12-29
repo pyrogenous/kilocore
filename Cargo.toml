@@ -1,0 +1,22 @@
+[package]
+name = "kilocore"
+version = "0.1.0"
+edition = "2024"
+description = "A from-scratch Minecraft: Java Edition server focused on low resource usage"
+publish = false
+
+[dependencies]
+tokio = { version = "1.55", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "macros", "signal", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.2"
+base64 = "0.23"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
