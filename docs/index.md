@@ -1,5 +1,6 @@
 ---
-title: Kilocore docs
+title: Kilocore Docs
+titleTemplate: false
 layout: false
 search: false
 head:

@@ -3,9 +3,13 @@ import { defineConfig } from 'vitepress'
 // docs.kilomc.org. The home page and downloads (kilomc.org) live in pyrogenous/www-kilomc.
 export default defineConfig({
   srcExclude: ['site/**'],
-  sitemap: { hostname: 'https://docs.kilomc.org' },
+  sitemap: {
+    hostname: 'https://docs.kilomc.org',
+    // The home and download pages only redirect
+    transformItems: (items) => items.filter(({ url }) => url.startsWith('guide/')),
+  },
   lang: 'en-US',
-  title: 'Documentation',
+  title: 'Kilocore Docs',
   description: 'A Minecraft: Java Edition server written from scratch in Rust, built to use as little CPU and memory as possible.',
   cleanUrls: true,
   lastUpdated: true,
@@ -14,6 +18,30 @@ export default defineConfig({
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
     ['meta', { name: 'theme-color', content: '#0a0a0a' }],
   ],
+  transformHead({ pageData, title, description }) {
+    // The other pages only redirect and set their own canonical address
+    if (!pageData.relativePath.startsWith('guide/')) return
+    const home = 'https://kilomc.org/'
+    const docs = 'https://docs.kilomc.org/'
+    const url = docs + pageData.relativePath.replace(/\.md$/, '')
+    const crumb = (position: number, name: string, item: string) => ({ '@type': 'ListItem', position, name, item })
+    const breadcrumbs = {
+      '@context': 'https://schema.org',
+      '@type': 'BreadcrumbList',
+      itemListElement: [crumb(1, 'Kilocore', home), crumb(2, 'Docs', docs), crumb(3, pageData.title, url)],
+    }
+    return [
+      ['link', { rel: 'canonical', href: url }],
+      ['meta', { property: 'og:type', content: 'article' }],
+      ['meta', { property: 'og:site_name', content: 'Kilocore Docs' }],
+      ['meta', { property: 'og:title', content: title }],
+      ['meta', { property: 'og:description', content: description }],
+      ['meta', { property: 'og:url', content: url }],
+      ['meta', { property: 'og:image', content: home + 'og.png' }],
+      ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
+      ['script', { type: 'application/ld+json' }, JSON.stringify(breadcrumbs)],
+    ]
+  },
   themeConfig: {
     logo: { light: '/kilo-light.svg', dark: '/kilo-dark.svg', alt: 'KILO docs' },
     siteTitle: false,
