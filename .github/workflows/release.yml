@@ -98,15 +98,16 @@ jobs:
           ext=""
           [[ "$TARGET" == *windows* ]] && ext=".exe"
           name="kilocore-$TARGET$ext"
-          mkdir dist
-          cp "target/$TARGET/release/kilocore$ext" "dist/$name"
-          cd dist
+          # Not dist/: that folder may exist in the repository, and its files would be published.
+          mkdir release-assets
+          cp "target/$TARGET/release/kilocore$ext" "release-assets/$name"
+          cd release-assets
           if command -v sha256sum >/dev/null; then sha256sum "$name"; else shasum -a 256 "$name"; fi > "$name.sha256"
           cat "$name.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: kilocore-${{ matrix.target }}
-          path: dist/*
+          path: release-assets/*
           if-no-files-found: error
 
   publish:
@@ -117,15 +118,15 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
-          path: dist
+          path: release-assets
           merge-multiple: true
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          ls -l dist
-          gh release create "v$VERSION" dist/* \
+          ls -l release-assets
+          gh release create "v$VERSION" release-assets/* \
             --verify-tag \
             --title "kilocore v$VERSION" \
             --generate-notes
