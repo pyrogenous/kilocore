@@ -1,7 +1,7 @@
 //! Launching the server under test and sampling its resources.
 
-use super::Options;
 use super::client::{self, Target};
+use super::{Options, World};
 use crate::sys;
 use crate::task::{Ctx, KillOnDrop};
 use anyhow::{Context as _, Result, bail};
@@ -16,7 +16,13 @@ use std::time::{Duration, Instant};
 const MIB: f64 = (1 << 20) as f64;
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
 
-fn config(port: u16, workers: usize) -> String {
+fn config(port: u16, workers: usize, world: World) -> String {
+    // A key that a release does not know keeps it from starting.
+    let world = match world {
+        World::Default => "",
+        World::Noise => "[world]\ngenerator = \"noise\"\nseed = 1234\n",
+        World::Flat => "[world]\ngenerator = \"flat\"\n",
+    };
     format!(
         r##"[network]
 bind = "127.0.0.1:{port}"
@@ -41,7 +47,7 @@ disconnect_message = "&cbench"
 [update]
 # No GitHub requests while measuring.
 check = false
-"##
+{world}"##
     )
 }
 
@@ -111,7 +117,7 @@ impl Spec {
             fs::create_dir_all(&dir)?;
             let tmp = TempDir(dir.clone());
             let toml = dir.join("server.toml");
-            fs::write(&toml, config(o.port, o.workers))?;
+            fs::write(&toml, config(o.port, o.workers, o.world))?;
             let icon = root.join("server-icon.png");
             if icon.exists() {
                 fs::copy(icon, dir.join("server-icon.png"))?;

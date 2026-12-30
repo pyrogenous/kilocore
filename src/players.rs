@@ -1,32 +1,44 @@
-//! Everyone who is in the world: the shared registry, and the hub task that shows
-//! players to each other.
+//! Everyone who is in the world: the shared registry, and the hub task that runs the
+//! game and shows players and items to each other.
 //!
 //! A player's own task only touches its [`Handle`] (its pose, its outbox) and drops
-//! rare [`Event`]s into an inbox. The [`Hub`] is one task that owns the tracking state,
-//! so nothing on the movement path waits for a lock another player holds for long.
+//! [`Event`]s into an inbox. The [`Hub`] is one task that owns the game's state, so
+//! nothing on the movement path waits for a lock another player holds for long. What
+//! the events do to the world is in [`crate::mechanics`].
 //! Each broadcast packet is encoded once per protocol, already framed and compressed,
 //! into [`Bytes`]; recipients get references to it.
 
+use crate::entities::{Items, chunk_of};
+use crate::inventory::{Inventory, ItemStack};
+use crate::mechanics::{State, Vitals};
 use crate::net::buf::Body;
 use crate::net::conn;
+use crate::net::game::{self, Action};
 use crate::net::login::Profile;
 use crate::net::nbt;
 use crate::net::play::{self as pkt, GameMode, Pose};
 use crate::net::versions::{self, Version};
+use crate::world::{BlockPos, ChunkPos, Maker, World};
 use bytes::Bytes;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
-/// Movement is sent 10 times per second, as vanilla does for players. Clients
+/// The game runs at vanilla's 20 ticks per second.
+const TICK: Duration = Duration::from_millis(50);
+/// Movement is sent every second tick, as vanilla does for players. Clients
 /// interpolate between updates.
-const TICK: Duration = Duration::from_millis(100);
-/// Ticks between updates of the ping bars in the player list (30 s).
-const LATENCY_TICKS: u32 = 300;
+const TRACK_TICKS: u32 = 2;
+/// Movement updates between two of the ping bars in the player list (30 s).
+const LATENCY_TRACKS: u32 = 300;
+/// Actions of one player that may wait for the hub before their task pauses.
+const MAX_PENDING: u32 = 256;
+/// Players whose belongings are kept after they left, until the server stops.
+const KEEP_LEFT: usize = 256;
 /// Bytes that may wait for one client before it counts as too slow. The bytes are
 /// shared with every other recipient, so slow clients do not add up.
 const OUTBOX_LIMIT: usize = 512 * 1024;
@@ -68,7 +80,7 @@ impl Outbox {
     }
 
     /// Queues a frame. A client that lets more than the limit pile up is closed.
-    fn push(&self, frame: Bytes) {
+    pub fn push(&self, frame: Bytes) {
         let mut q = lock(&self.queue);
         if q.closed.is_some() {
             return;
@@ -137,7 +149,15 @@ pub struct Handle {
     pub entity_id: i32,
     profile: Profile,
     version: &'static Version,
-    game_mode: GameMode,
+    /// May change game modes.
+    pub operator: bool,
+    game_mode: AtomicU8,
+    /// Waiting on the death screen.
+    dead: AtomicBool,
+    /// Actions sent to the hub and not handled yet.
+    pending: AtomicU32,
+    /// The world's revision before the client got its first chunks.
+    seen: u64,
     /// Smoothed round trip in ms.
     pub latency: AtomicI32,
     pose: Mutex<Pose>,
@@ -148,6 +168,34 @@ impl Handle {
     pub fn set_pose(&self, pose: Pose) {
         *lock(&self.pose) = pose;
     }
+
+    pub fn pose(&self) -> Pose {
+        *lock(&self.pose)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.profile.name
+    }
+
+    pub fn uuid(&self) -> u128 {
+        self.profile.uuid
+    }
+
+    pub fn game_mode(&self) -> GameMode {
+        GameMode::ALL[self.game_mode.load(Ordering::Relaxed) as usize & 3]
+    }
+
+    pub fn set_game_mode(&self, mode: GameMode) {
+        self.game_mode.store(mode as u8, Ordering::Relaxed);
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+
+    pub fn set_dead(&self, dead: bool) {
+        self.dead.store(dead, Ordering::Release);
+    }
 }
 
 enum Event {
@@ -155,6 +203,10 @@ enum Event {
     Leave(Arc<Handle>),
     Chat(Arc<Handle>, String),
     List(Arc<Handle>),
+    Act(Arc<Handle>, Action),
+    /// Fell this many blocks and hit the ground.
+    Landed(Arc<Handle>, f32),
+    GameMode(Arc<Handle>, GameMode, Option<String>),
 }
 
 /// The registry shared by all connections.
@@ -164,12 +216,16 @@ pub struct Players {
     slots: Arc<Semaphore>,
     online: AtomicUsize,
     next_id: AtomicI32,
-    /// Joins, leaves and chat for the hub. Bounded by `max` and the chat rate limit.
+    /// For the hub. Bounded by `max`, the chat rate limit and [`MAX_PENDING`].
     inbox: Mutex<Vec<Event>>,
     wake: Notify,
     compression: Option<usize>,
     view_distance: i32,
     outbox_limit: usize,
+    pub world: Arc<World>,
+    pub maker: Arc<Maker>,
+    /// Names in lower case.
+    operators: Vec<String>,
 }
 
 /// A player's place in the world. Dropping it, however the connection ended, takes
@@ -192,6 +248,26 @@ impl Membership {
         self.players.send(Event::Chat(self.handle.clone(), message));
     }
 
+    /// Hands an action to the hub. A client that sends more than the hub can handle
+    /// has to wait, and its next packets stay in its connection.
+    pub async fn act(&self, action: Action) {
+        while self.handle.pending.load(Ordering::Relaxed) >= MAX_PENDING {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        self.handle.pending.fetch_add(1, Ordering::Relaxed);
+        self.players.send(Event::Act(self.handle.clone(), action));
+    }
+
+    pub fn landed(&self, distance: f32) {
+        self.players
+            .send(Event::Landed(self.handle.clone(), distance));
+    }
+
+    pub fn game_mode_command(&self, mode: GameMode, target: Option<String>) {
+        self.players
+            .send(Event::GameMode(self.handle.clone(), mode, target));
+    }
+
     /// Asks for the list of online players, sent as a chat line.
     pub fn list(&self) {
         self.players.send(Event::List(self.handle.clone()));
@@ -206,7 +282,13 @@ impl Drop for Membership {
 }
 
 impl Players {
-    pub fn new(max: i32, compression: Option<usize>, view_distance: i32) -> Self {
+    pub fn new(
+        max: i32,
+        compression: Option<usize>,
+        view_distance: i32,
+        world: Arc<World>,
+        operators: &[String],
+    ) -> Self {
         let max = (max.max(0) as usize).min(Semaphore::MAX_PERMITS);
         Self {
             max,
@@ -218,6 +300,9 @@ impl Players {
             compression,
             view_distance,
             outbox_limit: OUTBOX_LIMIT,
+            maker: Maker::new(world.clone()),
+            world,
+            operators: operators.iter().map(|n| n.to_lowercase()).collect(),
         }
     }
 
@@ -243,7 +328,12 @@ impl Players {
         }
     }
 
-    /// Adds a player whose client is ready to be told about the others.
+    pub fn is_operator(&self, name: &str) -> bool {
+        self.operators.contains(&name.to_lowercase())
+    }
+
+    /// Adds a player whose client is ready to be told about the others. `seen` is the
+    /// world's revision before the first chunk was sent.
     pub fn join(
         self: &Arc<Self>,
         entity_id: i32,
@@ -251,12 +341,17 @@ impl Players {
         version: &'static Version,
         game_mode: GameMode,
         pose: Pose,
+        seen: u64,
     ) -> Membership {
         let handle = Arc::new(Handle {
             entity_id,
+            operator: self.is_operator(&profile.name),
             profile,
             version,
-            game_mode,
+            game_mode: AtomicU8::new(game_mode as u8),
+            dead: AtomicBool::new(false),
+            pending: AtomicU32::new(0),
+            seen,
             latency: AtomicI32::new(0),
             pose: Mutex::new(pose),
             outbox: Outbox::new(self.outbox_limit),
@@ -278,12 +373,14 @@ impl Players {
     pub async fn run(self: Arc<Self>) {
         let mut hub = Hub::new(&self);
         let mut ticker = tokio::time::interval(TICK);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Timers on Windows are up to 16 ms late. Keeping to the original schedule makes
+        // up for that; a delay after each late tick would slow the game down.
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = self.wake.notified() => hub.handle_events(&self),
+                _ = self.wake.notified() => hub.handle_events(),
                 _ = ticker.tick(), if !hub.entries.is_empty() => {
-                    hub.handle_events(&self);
+                    hub.handle_events();
                     hub.tick();
                 }
             }
@@ -293,7 +390,7 @@ impl Players {
 
 /// One broadcast packet (or a few in a row), encoded on first use for each protocol.
 #[derive(Default)]
-struct Shared([Option<Bytes>; versions::COUNT]);
+pub struct Shared([Option<Bytes>; versions::COUNT]);
 
 impl Shared {
     fn get(&mut self, v: &Version, encode: impl FnOnce() -> Bytes) -> Bytes {
@@ -302,21 +399,21 @@ impl Shared {
 }
 
 /// Encodes and frames packets; the buffers are reused.
-struct Encoder {
+pub struct Encoder {
     body: Body,
     out: Vec<u8>,
     compression: Option<usize>,
 }
 
 impl Encoder {
-    fn add(&mut self, write: impl FnOnce(&mut Body)) -> &mut Self {
+    pub fn add(&mut self, write: impl FnOnce(&mut Body)) -> &mut Self {
         write(&mut self.body);
         conn::frame(self.body.as_bytes(), self.compression, &mut self.out);
         self
     }
 
     /// Everything added since the last call, in memory of exactly that size.
-    fn finish(&mut self) -> Bytes {
+    pub fn finish(&mut self) -> Bytes {
         let b = Bytes::copy_from_slice(&self.out);
         self.out.clear();
         b
@@ -329,32 +426,62 @@ impl Encoder {
     }
 }
 
-struct Entry {
-    handle: Arc<Handle>,
+/// Small random numbers for drops and scatter; nothing secret depends on them.
+pub struct Rng(u32);
+
+impl Rng {
+    pub fn next(&mut self) -> u32 {
+        // xorshift32
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0 >> 3
+    }
+
+    /// 0 to 1.
+    pub fn unit(&mut self) -> f32 {
+        (self.next() & 0xffff) as f32 / 65536.0
+    }
+}
+
+pub struct Entry {
+    pub handle: Arc<Handle>,
+    /// What the rules of the game know about the player.
+    pub state: State,
     /// The pose every client that sees this player knows.
     known: Pose,
     /// The pose this tick moves them to.
     next: Pose,
     /// Player Info with this player, for those who join later.
-    info: Shared,
+    pub info: Shared,
 }
 
-type Chunk = (i32, i32);
-
-fn chunk(p: &Pose) -> Chunk {
+fn chunk(p: &Pose) -> ChunkPos {
     // 4096 units per block, 16 blocks per chunk.
     ((p.pos[0] >> 16) as i32, (p.pos[2] >> 16) as i32)
 }
 
+fn near(a: ChunkPos, b: ChunkPos, range: i32) -> bool {
+    (a.0 - b.0).abs() <= range && (a.1 - b.1).abs() <= range
+}
+
+/// The packets that show an item to someone, where everyone else sees it.
+fn spawn_item(items: &Items, i: usize, v: &Version, enc: &mut Encoder) -> Bytes {
+    let (id, pos, motion) = (items.id[i], items.known[i], items.motion[i]);
+    enc.add(|b| game::add_item(b, v, id, pos, motion))
+        .add(|b| game::item_data(b, v, id, items.stack[i]))
+        .finish()
+}
+
 impl Entry {
-    fn version(&self) -> &'static Version {
+    pub fn version(&self) -> &'static Version {
         self.handle.version
     }
 
     fn info(&mut self, v: &Version, enc: &mut Encoder) -> Bytes {
-        let h = &self.handle;
+        let (h, mode) = (&self.handle, self.state.mode);
         self.info.get(v, || {
-            enc.add(|b| pkt::player_info_add(b, v, &h.profile, h.game_mode, 0))
+            enc.add(|b| pkt::player_info_add(b, v, &h.profile, mode, 0))
                 .finish()
         })
     }
@@ -363,25 +490,47 @@ impl Entry {
     fn spawn(&self, v: &Version, enc: &mut Encoder) -> Bytes {
         let h = &self.handle;
         enc.add(|b| pkt::add_player(b, v, h.entity_id, h.profile.uuid, &self.known))
-            .add(|b| pkt::show_skin_layers(b, v, h.entity_id))
-            .finish()
+            .add(|b| pkt::show_skin_layers(b, v, h.entity_id));
+        let worn = self.state.worn();
+        if !worn.is_empty() {
+            enc.add(|b| game::equipment(b, v, h.entity_id, &worn));
+        }
+        enc.finish()
     }
 }
 
-/// Owns who sees whom. Two players see each other when their chunks are at most the
-/// view distance apart, which is symmetric, so there is no list of viewers to keep.
-struct Hub {
-    entries: Vec<Entry>,
-    enc: Encoder,
+/// Where clients see an item.
+fn item_pose(pos: [f64; 3], on_ground: bool) -> Pose {
+    Pose {
+        on_ground,
+        ..Pose::standing_at(pos)
+    }
+}
+
+/// Owns the game's state and who sees whom. Two players see each other when their
+/// chunks are at most the view distance apart, which is symmetric, so there is no list
+/// of viewers to keep. The same goes for items.
+pub struct Hub {
+    pub entries: Vec<Entry>,
+    pub enc: Encoder,
+    pub world: Arc<World>,
+    pub items: Items,
+    pub rng: Rng,
+    /// Game ticks since the start; they only pass while someone is online.
+    pub ticks: u32,
+    players: Arc<Players>,
     range: i32,
     max: usize,
-    ticks: u32,
+    /// Movement updates since the ping bars were sent.
+    tracks: u32,
+    /// Belongings of players who left, the latest last.
+    left: VecDeque<(u128, Inventory, Vitals)>,
     /// Reused by `send_moves`: entry indices ordered by chunk.
     order: Vec<usize>,
 }
 
 impl Hub {
-    fn new(p: &Players) -> Self {
+    fn new(p: &Arc<Players>) -> Self {
         Self {
             entries: Vec::new(),
             enc: Encoder {
@@ -389,15 +538,34 @@ impl Hub {
                 out: Vec::new(),
                 compression: p.compression,
             },
+            world: p.world.clone(),
+            items: Items::default(),
+            rng: Rng(0x2545_f491),
+            ticks: 0,
+            players: p.clone(),
             range: p.view_distance,
             max: p.max,
-            ticks: 0,
+            tracks: 0,
+            left: VecDeque::new(),
             order: Vec::new(),
         }
     }
 
-    fn handle_events(&mut self, p: &Players) {
-        let events = std::mem::take(&mut *lock(&p.inbox));
+    fn index_of(&self, h: &Arc<Handle>) -> Option<usize> {
+        self.entries.iter().position(|e| Arc::ptr_eq(&e.handle, h))
+    }
+
+    /// The index of an online player, by name.
+    pub fn find(&self, name: &str) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|e| e.handle.name().eq_ignore_ascii_case(name))
+    }
+
+    fn handle_events(&mut self) {
+        let events = std::mem::take(&mut *lock(&self.players.inbox));
+        // Actions come in runs from the same player.
+        let mut last = None;
         for e in events {
             match e {
                 Event::Join(h) => self.join(h),
@@ -407,26 +575,104 @@ impl Hub {
                     self.say(&json!(format!("<{}> {message}", from.profile.name)));
                 }
                 Event::List(h) => self.list(&h),
+                Event::Act(h, action) => {
+                    h.pending.fetch_sub(1, Ordering::Relaxed);
+                    let same = |i: &usize| {
+                        let e: Option<&Entry> = self.entries.get(*i);
+                        e.is_some_and(|e| Arc::ptr_eq(&e.handle, &h))
+                    };
+                    last = last.filter(same).or_else(|| self.index_of(&h));
+                    if let Some(i) = last {
+                        self.act(i, action);
+                    }
+                }
+                Event::Landed(h, distance) => {
+                    if let Some(i) = self.index_of(&h) {
+                        self.landed(i, distance);
+                    }
+                }
+                Event::GameMode(h, mode, target) => {
+                    if let Some(i) = self.index_of(&h).filter(|_| h.operator) {
+                        let answer = self.gamemode_command(i, mode, target.as_deref());
+                        self.tell(i, &answer);
+                    }
+                }
             }
         }
     }
 
     /// Sends one packet to everyone, encoded once per protocol.
-    fn broadcast(&mut self, encode: impl Fn(&mut Encoder, &Version) -> Bytes) {
+    pub fn broadcast(&mut self, encode: impl Fn(&mut Encoder, &Version) -> Bytes) {
+        self.send_if(|_, _| true, encode);
+    }
+
+    /// Sends one packet to the players `to` accepts, encoded once per protocol.
+    fn send_if(
+        &mut self,
+        to: impl Fn(usize, &Entry) -> bool,
+        encode: impl Fn(&mut Encoder, &Version) -> Bytes,
+    ) {
         let mut packet = Shared::default();
-        for e in &self.entries {
-            let v = e.version();
-            let frame = packet.get(v, || encode(&mut self.enc, v));
-            e.handle.outbox.push(frame);
+        for (i, e) in self.entries.iter().enumerate() {
+            if to(i, e) {
+                let v = e.version();
+                let frame = packet.get(v, || encode(&mut self.enc, v));
+                e.handle.outbox.push(frame);
+            }
         }
     }
 
-    fn say(&mut self, text: &Value) {
+    /// To everyone who sees a player, but not to the player.
+    pub fn show_player(&mut self, i: usize, encode: impl Fn(&mut Encoder, &Version) -> Bytes) {
+        let (at, range) = (chunk(&self.entries[i].known), self.range);
+        self.send_if(|j, e| j != i && near(at, chunk(&e.known), range), encode);
+    }
+
+    pub fn show_player_and_self(
+        &mut self,
+        i: usize,
+        encode: impl Fn(&mut Encoder, &Version) -> Bytes,
+    ) {
+        let (at, range) = (chunk(&self.entries[i].known), self.range);
+        self.send_if(|_, e| near(at, chunk(&e.known), range), encode);
+    }
+
+    /// To everyone whose client may have the chunk of a block, except one entity.
+    ///
+    /// A player's task sends chunks on its own as they move, so this goes by where they
+    /// are right now and one chunk further: a client ignores blocks it has no chunk
+    /// for, but must not miss one.
+    pub fn show_block(
+        &mut self,
+        pos: BlockPos,
+        except: Option<i32>,
+        encode: impl Fn(&mut Encoder, &Version) -> Bytes,
+    ) {
+        let (at, range) = (pos.chunk(), self.range + 1);
+        self.send_if(
+            |_, e| Some(e.handle.entity_id) != except && near(at, chunk(&e.handle.pose()), range),
+            encode,
+        );
+    }
+
+    fn show_item(&mut self, at: [f64; 3], encode: impl Fn(&mut Encoder, &Version) -> Bytes) {
+        let (at, range) = (chunk_of(at), self.range);
+        self.send_if(|_, e| near(at, chunk(&e.known), range), encode);
+    }
+
+    pub fn say(&mut self, text: &Value) {
         self.broadcast(|enc, v| enc.chat(v, text));
     }
 
-    fn in_range(&self, a: Chunk, b: Chunk) -> bool {
-        (a.0 - b.0).abs() <= self.range && (a.1 - b.1).abs() <= self.range
+    /// A chat line only this player sees.
+    pub fn tell(&mut self, i: usize, text: &str) {
+        let e = &self.entries[i];
+        let frame = self.enc.chat(e.version(), &json!(text));
+        e.handle.outbox.push(frame);
+    }
+
+    fn in_range(&self, a: ChunkPos, b: ChunkPos) -> bool {
+        near(a, b, self.range)
     }
 
     fn join(&mut self, h: Arc<Handle>) {
@@ -441,9 +687,16 @@ impl Hub {
             self.leave(&old);
         }
 
-        let pose = *lock(&h.pose);
+        let pose = h.pose();
+        let mut state = State::new(h.game_mode());
+        if let Some(i) = self.left.iter().position(|l| l.0 == h.uuid())
+            && let Some((_, inventory, vitals)) = self.left.remove(i)
+        {
+            (state.inventory, state.vitals) = (inventory, vitals);
+        }
         let mut new = Entry {
             handle: h,
+            state,
             known: pose,
             next: pose,
             info: Shared::default(),
@@ -468,15 +721,107 @@ impl Hub {
         }
         let text = json!({"text": format!("{} joined the game", new.handle.profile.name), "color": "yellow"});
         self.entries.push(new);
+        let i = self.entries.len() - 1;
+        self.catch_up(i);
+        self.show_items_to(i);
+        self.welcome(i);
         self.say(&text);
+    }
+
+    /// Sends the chunks again that changed while the player's client was loading them.
+    fn catch_up(&mut self, i: usize) {
+        let e = &self.entries[i];
+        let seen = e.handle.seen;
+        if self.world.revision() == seen {
+            return;
+        }
+        let ((x, z), r) = (chunk(&e.known), self.range);
+        for at in (x - r..=x + r).flat_map(|x| (z - r..=z + r).map(move |z| (x, z))) {
+            if self.world.changed_since(at, seen) {
+                e.handle.outbox.push(self.world.encode(e.version(), at));
+            }
+        }
+    }
+
+    fn show_items_to(&mut self, i: usize) {
+        let e = &self.entries[i];
+        for item in 0..self.items.len() {
+            if near(
+                chunk_of(self.items.known[item]),
+                chunk(&e.known),
+                self.range,
+            ) {
+                let frame = spawn_item(&self.items, item, e.version(), &mut self.enc);
+                e.handle.outbox.push(frame);
+            }
+        }
+    }
+
+    /// A player's client forgot all entities, and the player is somewhere else: shows
+    /// everything around the new place, and the player to those who are there.
+    pub fn reappear(&mut self, i: usize) {
+        let id = self.entries[i].handle.entity_id;
+        self.show_player(i, |enc, v| {
+            enc.add(|b| pkt::remove_entity(b, v, id)).finish()
+        });
+        let pose = self.entries[i].handle.pose();
+        let e = &mut self.entries[i];
+        (e.known, e.next) = (pose, pose);
+        let e = &self.entries[i];
+        let mut spawn = Shared::default();
+        for (j, other) in self.entries.iter().enumerate() {
+            if j != i && near(chunk(&pose), chunk(&other.known), self.range) {
+                let (v, ov) = (e.version(), other.version());
+                e.handle.outbox.push(other.spawn(v, &mut self.enc));
+                let frame = spawn.get(ov, || e.spawn(ov, &mut self.enc));
+                other.handle.outbox.push(frame);
+            }
+        }
+        self.show_items_to(i);
+    }
+
+    pub fn spawn_item(&mut self, s: ItemStack, pos: [f64; 3], motion: [f32; 3], delay: u8) {
+        if s.is_empty() {
+            return;
+        }
+        let id = self.players.next_entity_id();
+        if let Some(gone) = self.items.spawn(id, s, pos, motion, delay) {
+            self.broadcast(|enc, v| enc.add(|b| pkt::remove_entity(b, v, gone)).finish());
+        }
+        let (i, items) = (self.items.len() - 1, std::mem::take(&mut self.items));
+        self.show_item(pos, |enc, v| spawn_item(&items, i, v, enc));
+        self.items = items;
+    }
+
+    fn remove_item(&mut self, i: usize) {
+        let (id, at) = (self.items.id[i], self.items.known[i]);
+        self.items.remove(i);
+        self.show_item(at, |enc, v| {
+            enc.add(|b| pkt::remove_entity(b, v, id)).finish()
+        });
     }
 
     fn leave(&mut self, h: &Arc<Handle>) {
         // Already gone if the same account joined again.
-        let Some(i) = self.entries.iter().position(|e| Arc::ptr_eq(&e.handle, h)) else {
+        let Some(i) = self.index_of(h) else {
             return;
         };
-        let gone = self.entries.swap_remove(i);
+        let mut gone = self.entries.swap_remove(i);
+        gone.state.inventory.close();
+        let State {
+            inventory, vitals, ..
+        } = gone.state;
+        if inventory != Inventory::default() || vitals.is_worse_than_new() {
+            if self.left.len() == KEEP_LEFT {
+                self.left.pop_front();
+            }
+            let vitals = if vitals.dead {
+                Vitals::default()
+            } else {
+                vitals
+            };
+            self.left.push_back((h.uuid(), inventory, vitals));
+        }
         let (id, uuid) = (h.entity_id, h.profile.uuid);
         // Removing an entity a client does not have is harmless.
         self.broadcast(|enc, v| {
@@ -491,6 +836,7 @@ impl Hub {
             self.entries = Vec::new();
             self.order = Vec::new();
             self.enc.out = Vec::new();
+            self.world.trim();
         }
     }
 
@@ -515,8 +861,140 @@ impl Hub {
     }
 
     fn tick(&mut self) {
+        self.ticks = self.ticks.wrapping_add(1);
+        for i in 0..self.entries.len() {
+            self.tick_player(i);
+        }
+        if self.items.len() > 0 {
+            self.tick_items();
+        }
+        if self.ticks.is_multiple_of(TRACK_TICKS) {
+            self.track();
+        }
+    }
+
+    fn tick_items(&mut self) {
+        let mut chunks: Vec<ChunkPos> = self.entries.iter().map(|e| chunk(&e.known)).collect();
+        chunks.sort_unstable();
+        chunks.dedup();
+        let range = self.range;
+        let ticked = self
+            .items
+            .tick(&self.world, |c| chunks.iter().any(|p| near(*p, c, range)));
+        for i in ticked.moved {
+            self.sync_item(i);
+        }
+        for i in ticked.resized {
+            self.resize_item(i);
+        }
+        for i in ticked.gone {
+            self.remove_item(i);
+        }
+        if self.ticks.is_multiple_of(2) {
+            self.pick_up_items();
+        }
+        self.items.shrink();
+    }
+
+    fn resize_item(&mut self, i: usize) {
+        let (id, s, at) = (self.items.id[i], self.items.stack[i], self.items.known[i]);
+        self.show_item(at, |enc, v| {
+            enc.add(|b| game::item_data(b, v, id, s)).finish()
+        });
+    }
+
+    /// Tells clients where an item is now.
+    fn sync_item(&mut self, i: usize) {
+        let items = std::mem::take(&mut self.items);
+        let (id, was, now, motion) = (items.id[i], items.known[i], items.pos[i], items.motion[i]);
+        let (a, b) = (chunk_of(was), chunk_of(now));
+        let still = motion == [0.0; 3];
+        let (from, to) = (item_pose(was, false), item_pose(now, still));
+        let range = self.range;
+        let sees = move |c: ChunkPos, e: &Entry| near(c, chunk(&e.known), range);
+        self.send_if(
+            |_, e| sees(a, e) && sees(b, e),
+            |enc, v| {
+                enc.add(|p| pkt::move_entity(p, v, id, &from, &to))
+                    .add(|p| game::entity_motion(p, v, id, motion))
+                    .finish()
+            },
+        );
+        if a != b {
+            self.send_if(
+                |_, e| sees(a, e) && !sees(b, e),
+                |enc, v| enc.add(|p| pkt::remove_entity(p, v, id)).finish(),
+            );
+        }
+        self.items = items;
+        self.items.known[i] = now;
+        if a != b {
+            let items = std::mem::take(&mut self.items);
+            self.send_if(
+                |_, e| !sees(a, e) && sees(b, e),
+                |enc, v| spawn_item(&items, i, v, enc),
+            );
+            self.items = items;
+        }
+    }
+
+    /// Gives items to the players who stand next to them.
+    fn pick_up_items(&mut self) {
+        // Sorted by x, so each item only looks at players in its strip of the world.
+        let mut players: Vec<([f64; 3], usize)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.state.vitals.dead && e.state.mode != GameMode::Spectator)
+            .map(|(i, e)| (e.handle.pose().position(), i))
+            .collect();
+        players.sort_unstable_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+        const SIDE: f64 = 1.425;
+        for item in (0..self.items.len()).rev() {
+            if self.items.delay[item] > 0 {
+                continue;
+            }
+            let p = self.items.pos[item];
+            let from = players.partition_point(|q| q.0[0] < p[0] - SIDE);
+            for (q, i) in &players[from..] {
+                if q[0] > p[0] + SIDE {
+                    break;
+                }
+                let (dy, dz) = (p[1] - q[1], p[2] - q[2]);
+                if dz.abs() > SIDE || !(-0.75..=2.3).contains(&dy) {
+                    continue;
+                }
+                let before = self.items.stack[item];
+                let mut rest = before;
+                self.entries[*i].state.inventory.add(&mut rest);
+                let taken = before.count - rest.count;
+                if taken == 0 {
+                    continue;
+                }
+                let (id, by) = (self.items.id[item], self.entries[*i].handle.entity_id);
+                self.show_item(self.items.known[item], |enc, v| {
+                    enc.add(|b| game::take_item(b, v, id, by, taken)).finish()
+                });
+                self.sync(*i);
+                if rest.is_empty() {
+                    self.remove_item(item);
+                    break;
+                }
+                self.items.stack[item] = rest;
+                self.resize_item(item);
+            }
+        }
+    }
+
+    /// Sends movement, and shows and hides what came into or went out of range.
+    fn track(&mut self) {
         for e in &mut self.entries {
-            e.next = *lock(&e.handle.pose);
+            // The dead stay where they fell until they are back in the world.
+            e.next = if e.state.vitals.dead {
+                e.known
+            } else {
+                e.handle.pose()
+            };
         }
         self.update_visibility();
         self.send_moves();
@@ -524,9 +1002,9 @@ impl Hub {
             e.known = e.next;
         }
 
-        self.ticks += 1;
-        if self.ticks >= LATENCY_TICKS {
-            self.ticks = 0;
+        self.tracks += 1;
+        if self.tracks >= LATENCY_TRACKS {
+            self.tracks = 0;
             let all: Vec<(u128, i32)> = self
                 .entries
                 .iter()
@@ -550,6 +1028,20 @@ impl Hub {
             let (from, to) = (chunk(&a.known), chunk(&a.next));
             if from == to {
                 continue;
+            }
+            for item in 0..self.items.len() {
+                let at = chunk_of(self.items.known[item]);
+                let (before, after) = (self.in_range(from, at), self.in_range(to, at));
+                if before != after {
+                    let v = a.version();
+                    let frame = if after {
+                        spawn_item(&self.items, item, v, &mut self.enc)
+                    } else {
+                        let id = self.items.id[item];
+                        self.enc.add(|b| pkt::remove_entity(b, v, id)).finish()
+                    };
+                    a.handle.outbox.push(frame);
+                }
             }
             let (mut spawn, mut remove) = (Shared::default(), Shared::default());
             for (j, b) in self.entries.iter().enumerate() {
@@ -637,4 +1129,4 @@ impl Hub {
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

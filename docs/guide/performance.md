@@ -8,32 +8,32 @@ Being light is the point of Kilocore, so we measure it. These numbers come from 
 
 | What | Result |
 |---|---|
-| From launch to the first answer | 14 to 29 ms (medians of 10 starts, on different runs) |
-| Memory with nobody connected | 6.1 MiB |
-| Memory under full load | 7.0 MiB at most |
+| From launch to the first answer | about 30 ms (median of 10 starts) |
+| Memory with nobody connected | 6.3 MiB |
+| Memory under full load | 7.2 MiB at most |
 | CPU with nobody connected | 0% |
-| Server list checks, each on a new connection | about 4,500 per second, using 74% of one core |
-| Size of the program | 3.4 MiB |
+| Server list checks, each on a new connection | about 4,200 per second, using 75% of one core |
+| Size of the program | 3.8 MiB |
 
 The test computer runs Windows 11 with an Intel hybrid CPU, and the server was limited to one fast core. Yours will give different numbers.
 
 ## Many players
 
-Here simulated players join, walk around all the time and write in chat every 10 seconds. They all stand within sight of each other, which is the hardest case: everyone has to hear about everyone.
+Here simulated players join, walk around all the time and write in chat every 10 seconds. They all stand within sight of each other, which is the hardest case: everyone has to hear about everyone. The world is the generated one.
 
 | Players | CPU, of one core | Memory, at most | Messages sent per second | Chat arrives after |
 |---|---|---|---|---|
-| 50 | 1.7% | 8.3 MiB | 37,000 | 0.7 ms |
-| 100 | 5.8% | 9.6 MiB | 149,000 | 1.5 ms |
-| 200 | 13% | 14.0 MiB | 601,000 | 3.7 ms |
-| 500 | 46% | 34.5 MiB | 3.8 million | 15 ms |
-| 1,000 | 95% | 102 MiB | 14.5 million | 60 ms |
+| 50 | 2.5% | 11.9 MiB | 39,000 | 0.8 ms |
+| 100 | 6.0% | 13.4 MiB | 158,000 | 1.3 ms |
+| 200 | 15% | 18.9 MiB | 633,000 | 3.7 ms |
+| 500 | 55% | 36.5 MiB | 3.9 million | 16 ms |
+| 1,000 | 88% | 67.7 MiB | 12.5 million | 87 ms |
 
-Nobody lost their connection. The chat time is the median, measured on the same computer, so your internet connection comes on top. After everyone left, memory went back to between 7 and 9 MiB.
+Nobody lost their connection. The chat time is the median, measured on the same computer, so your internet connection comes on top. After everyone left, memory went back to about 9 MiB. A flat world needs 3 to 4 MiB less with up to 200 players.
 
-- **Twice the crowd is four times the work.** Players spread over the world cost much less than players in one spot. A thousand in one place is about the limit of a single core.
-- **Slow players do not hurt the others.** With 200 players and 20 more who had stopped reading, the server disconnected all 20. Memory peaked at 20 MiB, and chat for the rest was as quick as before.
-- **What this leaves out.** The simulated players use offline mode, without encryption or compression. Real accounts cost extra CPU, because each player's messages are encrypted separately. We have not measured that yet.
+- **Twice the crowd is four times the work.** Players spread over the world cost much less than players in one spot. A thousand in one place is over the limit of a single core: they see each other move about 7 times a second instead of 10.
+- **Slow players do not hurt the others.** With 200 players and 20 more who had stopped reading, the server disconnected all 20. Memory peaked at 25 MiB, and chat for the rest was as quick as before.
+- **What this leaves out.** The simulated players use offline mode, without encryption. Real accounts cost extra CPU, because each player's messages are encrypted separately. We have not measured that yet.
 
 ## Try it yourself
 
@@ -66,6 +66,7 @@ For `bench players` you choose the crowd:
 | `--players 50,100,200` | How many players, one run after another. |
 | `--duration 30` | How long each run lasts, in seconds. |
 | `--chat-interval 10` | How often each player writes in chat, in seconds. |
+| `--world flat` | Uses a flat world instead of a generated one. |
 | `--stalled 20` | Adds players who stop reading, to see them disconnected. Give it 50 seconds or more. |
 
 ## How to read the results

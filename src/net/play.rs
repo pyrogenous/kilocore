@@ -2,6 +2,7 @@
 //! IDs come from [`super::versions`]; layouts were read from the 26.x clients.
 
 use super::buf::{Body, DecodeError, Reader};
+use super::game::{self, Action};
 use super::login::Profile;
 use super::versions::{Registry, Version};
 
@@ -20,6 +21,24 @@ pub enum GameMode {
     Spectator = 3,
 }
 
+impl GameMode {
+    pub const ALL: [GameMode; 4] = [
+        GameMode::Survival,
+        GameMode::Creative,
+        GameMode::Adventure,
+        GameMode::Spectator,
+    ];
+
+    pub fn name(self) -> &'static str {
+        ["survival", "creative", "adventure", "spectator"][self as usize]
+    }
+
+    /// Has health, gets hungry and uses items up.
+    pub fn is_mortal(self) -> bool {
+        matches!(self, GameMode::Survival | GameMode::Adventure)
+    }
+}
+
 /// Fields of Login (Play) the server chooses.
 #[derive(Debug, Clone)]
 pub struct JoinGame {
@@ -31,6 +50,8 @@ pub struct JoinGame {
     pub dimension_type: i32,
     pub dimension: &'static str,
     pub sea_level: i32,
+    /// Only changes how the client draws the horizon.
+    pub flat: bool,
     pub online_mode: bool,
 }
 
@@ -67,24 +88,27 @@ pub fn login(b: &mut Body, v: &Version, j: &JoinGame) {
         .varint(j.view_distance)
         .bool(false)
         .bool(true)
-        .bool(false)
-        .varint(j.dimension_type)
-        .string(j.dimension)
-        .i64(0);
+        .bool(false);
+    spawn_info(b, v, j);
+    if v.layout.login_has_online_mode {
+        b.bool(j.online_mode);
+    }
+    b.bool(false); // enforces secure chat
+}
+
+/// The part Login and Respawn share: where the player is, and in which mode.
+pub fn spawn_info(b: &mut Body, v: &Version, j: &JoinGame) {
+    b.varint(j.dimension_type).string(j.dimension).i64(0);
     if v.layout.game_mode_varint {
         b.varint(j.game_mode as i32).varint(0); // previous: none
     } else {
         b.u8(j.game_mode as u8).u8(0xff); // previous: -1, none
     }
     b.bool(false) // debug
-        .bool(true) // flat
+        .bool(j.flat)
         .bool(false) // no death location
         .varint(0)
         .varint(j.sea_level);
-    if v.layout.login_has_online_mode {
-        b.bool(j.online_mode);
-    }
-    b.bool(false); // enforces secure chat
 }
 
 pub fn game_event(b: &mut Body, v: &Version, event: u8, value: f32) {
@@ -199,6 +223,11 @@ pub fn to_fixed(pos: [f64; 3]) -> Fixed {
     pos.map(|c| (c * FIXED_ONE + 0.5).floor() as i64)
 }
 
+/// The angle in degrees, -180 to 180.
+pub fn degrees(angle: u8) -> f32 {
+    angle as i8 as f32 * 360.0 / 256.0
+}
+
 fn from_fixed(pos: Fixed) -> [f64; 3] {
     pos.map(|c| c as f64 / FIXED_ONE)
 }
@@ -210,6 +239,23 @@ pub struct Pose {
     pub yaw: u8,
     pub pitch: u8,
     pub on_ground: bool,
+}
+
+impl Pose {
+    /// The feet, in blocks.
+    pub fn position(&self) -> [f64; 3] {
+        from_fixed(self.pos)
+    }
+
+    /// Looking south, on the ground.
+    pub fn standing_at(pos: [f64; 3]) -> Self {
+        Self {
+            pos: to_fixed(pos),
+            yaw: 0,
+            pitch: 0,
+            on_ground: true,
+        }
+    }
 }
 
 /// Add Entity for a player: VarInt id, UUID, VarInt type, Double x/y/z, velocity
@@ -265,7 +311,6 @@ pub fn move_entity(b: &mut Body, v: &Version, id: i32, from: &Pose, to: &Pose) {
         if !path {
             b.f64(0.0).f64(0.0).f64(0.0); // velocity
         }
-        let degrees = |a: u8| a as i8 as f32 * 360.0 / 256.0;
         b.f32(degrees(to.yaw))
             .f32(degrees(to.pitch))
             .bool(to.on_ground);
@@ -301,17 +346,35 @@ pub fn system_chat(b: &mut Body, v: &Version, text_nbt: &[u8]) {
     b.start(v.data.ids.system_chat).bytes(text_nbt).bool(false); // not the action bar
 }
 
-/// The command tree for completion: a root whose children are plain words.
-pub fn commands(b: &mut Body, v: &Version, names: &[&str]) {
+/// The command tree for completion: plain words, each with the words that can follow.
+pub fn commands(b: &mut Body, v: &Version, commands: &[(&str, &[&str])]) {
+    const LITERAL: u8 = 0x01;
+    const EXECUTABLE: u8 = 0x04;
+    let words: usize = commands.iter().map(|c| c.1.len()).sum();
+    // Node 0 is the root, then the commands, then their words.
     b.start(v.data.ids.commands)
-        .varint(names.len() as i32 + 1)
-        .u8(0) // root
-        .varint(names.len() as i32);
-    for child in 1..=names.len() {
+        .varint((1 + commands.len() + words) as i32)
+        .u8(0)
+        .varint(commands.len() as i32);
+    for child in 1..=commands.len() {
         b.varint(child as i32);
     }
-    for name in names {
-        b.u8(0x01 | 0x04).varint(0).string(name); // literal, executable, no children
+    let mut next = 1 + commands.len() as i32;
+    for (name, words) in commands {
+        b.u8(if words.is_empty() {
+            LITERAL | EXECUTABLE
+        } else {
+            LITERAL
+        })
+        .varint(words.len() as i32);
+        for _ in *words {
+            b.varint(next);
+            next += 1;
+        }
+        b.string(name);
+    }
+    for word in commands.iter().flat_map(|c| c.1) {
+        b.u8(LITERAL | EXECUTABLE).varint(0).string(word);
     }
     b.varint(0); // index of the root
 }
@@ -336,6 +399,7 @@ pub enum Serverbound {
     Chat(String),
     /// A command, without the slash.
     Command(String),
+    Act(Action),
     /// Anything else: not needed by this server.
     Other(i32),
 }
@@ -431,7 +495,10 @@ pub fn decode(v: &Version, id: i32, mut r: Reader<'_>) -> Result<Serverbound, Mo
     } else if id == ids.sb_command || id == ids.sb_command_signed {
         return Ok(Serverbound::Command(r.string(MAX_CHAT)?.to_owned()));
     } else {
-        return Ok(Serverbound::Other(id));
+        match game::decode(v, id, &mut r)? {
+            Some(a) => Serverbound::Act(a),
+            None => return Ok(Serverbound::Other(id)),
+        }
     };
     if r.remaining() != 0 {
         return Err(DecodeError::TrailingBytes(r.remaining()).into());
@@ -476,6 +543,7 @@ mod tests {
             dimension_type: 0,
             dimension: "minecraft:overworld",
             sea_level: 63,
+            flat: true,
             online_mode: true,
         }
     }

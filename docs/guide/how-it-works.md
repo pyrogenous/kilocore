@@ -15,20 +15,27 @@ Every connection starts with a handshake that says what the game wants: the serv
 
 By default all of this runs on a single thread, using [Tokio](https://tokio.rs/). Waiting costs nothing, so an empty server uses no CPU. Slow work, such as asking Mojang about an account, happens on the side and holds nobody up.
 
-## One chunk for everyone
+## Land that is made when needed
 
-A chunk is a 16×16 column of the world. Usually a server keeps every chunk in memory for as long as someone is near.
+A chunk is a 16×16 column of the world. Usually a server keeps every chunk in memory for as long as someone is near. Kilocore keeps as little as it can:
 
-Our flat world is the same everywhere, so Kilocore builds one chunk, compresses it once, and sends that same data to everyone. Only the coordinates change. The memory it takes does not grow with the view distance or the number of players.
+- **Untouched land is not kept.** The same seed always gives the same chunk, so its blocks can be made again in about a millisecond. What stays is the finished, compressed message, up to 16 MiB of them, and every player gets that same data. However many players wait for a chunk, it is made once.
+- **Changed chunks remember what changed.** A chunk is a stack of 24 sections, and only a section where someone built gets its own copy.
+- **Few kinds of blocks, few bits.** A section lists the kinds of blocks in it and stores each block as a short number, often 4 bits. A section of only air or stone stores nothing more than that.
+- **A flat world is one chunk.** It is the same everywhere, so it is compressed once and only the coordinates change.
 
-This will change when worlds can be edited and saved. The goal of staying small will not.
+## The rules of the game
+
+One task runs the game, 20 times a second: digging, items, hunger and damage. Players' own tasks only pass on what they want to do, so there is no fighting over who may change a block first. Items lying still cost next to nothing, and with no players the whole game sleeps.
+
+What every block and item is like comes from tables that are part of the program: how hard it is, what it drops, its shape. They are made in advance from the official game's data and are ready to use, so nothing is read or converted at start-up. Tables and rules together made the program about a tenth larger.
 
 ## Many players, few messages
 
 When someone walks, everyone nearby has to know. With 100 people in one place that is 100 × 99 updates each time, so this is where a server gets slow if it is careless. Kilocore keeps it cheap in four ways:
 
 - **One place keeps track.** A single task knows who is online and who sees whom. The players' own tasks only leave their latest position for it, so nobody waits for anybody else.
-- **Ten times a second.** That is how often it looks at who moved, and it sends only the difference. The game fills in the steps between. With no players it sleeps.
+- **Ten times a second.** That is how often it looks at who moved, and it sends only the difference. The game fills in the steps between.
 - **Written once.** A chat line or a movement is put into bytes once for each game version, and everyone gets that same piece of memory.
 - **No endless queues.** At most 512 KiB may wait for one player. Someone whose connection cannot keep up is disconnected, and the others never notice.
 
@@ -46,6 +53,7 @@ Every Minecraft release moves things around: message numbers, block numbers, sma
 
 - Before login, messages are limited to 1 KiB, and slow connections are cut off.
 - Impossible positions are rejected instead of trusted.
+- Blocks out of reach, blocks broken too fast and items out of nowhere are refused, and the player is shown what is really there.
 - Chat has limits on length, characters and speed.
 - Updates are only installed if their checksum matches.
 
@@ -60,6 +68,10 @@ Every Minecraft release moves things around: message numbers, block numbers, sma
 | `src/login.rs` | Login and account checks |
 | `src/play.rs` | One player in the world: movement, chunks, chat limits and commands |
 | `src/players.rs` | All players together: who is online, who sees whom, and the queues |
+| `src/mechanics/` | The rules: breaking, placing, health and hunger |
+| `src/world/` | Chunks, light and the terrain generators |
+| `src/entities/`, `src/inventory.rs` | Items on the ground, and what players carry |
+| `src/data/` | The generated tables of blocks and items |
 | `src/net/` | The protocol: messages, encryption, compression |
 | `src/net/versions/` | The generated tables for each game version |
 | `src/update.rs` | The updater |

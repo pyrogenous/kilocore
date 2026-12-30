@@ -115,6 +115,11 @@ impl<'a> Reader<'a> {
         Ok(i64::from_be_bytes(b.try_into().unwrap()))
     }
 
+    pub fn u32(&mut self) -> Result<u32, DecodeError> {
+        let b = self.take(4)?;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
     /// The next `n` bytes, borrowed.
     #[cfg(test)]
     pub fn bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {

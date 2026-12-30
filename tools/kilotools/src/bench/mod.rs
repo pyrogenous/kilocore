@@ -64,6 +64,17 @@ impl Mode {
     }
 }
 
+/// The world the server under test makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum World {
+    /// Whatever the server does without being told; the only choice in older releases
+    Default,
+    /// Natural terrain, always the same
+    Noise,
+    /// Flat, comparable with releases that had no other world
+    Flat,
+}
+
 #[derive(Debug, Clone, clap::Args)]
 pub struct Options {
     /// What to measure
@@ -121,6 +132,9 @@ pub struct Options {
     /// Kilocore binary to measure (implies --no-build)
     #[arg(long)]
     pub binary: Option<PathBuf>,
+    /// World to make: old releases only know their own
+    #[arg(long, value_enum, default_value = "default")]
+    pub world: World,
     /// Kilocore worker_threads (1 = single-threaded)
     #[arg(long, default_value_t = 1)]
     pub workers: usize,

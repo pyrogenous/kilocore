@@ -48,7 +48,13 @@ If you see no such error, check that the server can reach `sessionserver.mojang.
 
 ## My blocks disappear
 
-Nothing is wrong. Building is not finished yet: see [what is missing](./what-is-kilocore#what-is-missing).
+If they are gone after the server was restarted: nothing is saved yet, see [what is missing](./what-is-kilocore#what-is-missing).
+
+If a block comes back right after you broke it, or vanishes right after you placed it, the server refused: it was out of reach, someone stood in the way, or your game mode does not allow it.
+
+## The world is no longer flat
+
+Newer versions make natural terrain unless you ask for something else. Add `generator = "flat"` under [`[world]`](./configuration#world) in `server.toml`.
 
 ## I cannot see my friend
 

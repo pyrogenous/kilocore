@@ -55,6 +55,8 @@ What people see in the server list before they join.
 
 ::: info Coming from 0.2 or older?
 `max_players` used to be only a number and now is a real limit, so check that yours is high enough. `online_players` is no longer used, because the list shows the real count. You can delete that line; the server ignores it.
+
+The world used to be flat. A settings file without `generator` now gives you natural terrain; add `generator = "flat"` under `[world]` to keep the old one.
 :::
 
 ## `[login]` {#login}
@@ -75,7 +77,10 @@ What players find when they join. See [The world](./world).
 
 | Setting | Default | What it does |
 |---|---|---|
+| `generator` | `"noise"` | `noise` for natural terrain, `flat` for a flat world. |
+| `seed` | random | Any whole number. The same seed always makes the same terrain. A new file gets a random one; without this line it is 0. |
 | `game_mode` | `"creative"` | `survival`, `creative`, `adventure` or `spectator`. |
+| `operators` | `[]` | Names of the players who may use [`/gamemode`](./chat#commands). |
 | `view_distance` | `6` | How many chunks players see in each direction, from 2 to 32. |
 | `keep_alive_interval_ms` | `10000` | How often the server checks that a player is still there. |
 | `keep_alive_timeout_ms` | `30000` | A player who does not answer within this time is disconnected. |

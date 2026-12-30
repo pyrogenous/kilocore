@@ -48,6 +48,16 @@ Finished on 30 December 2026, for the release after v0.2.0.
 - players whose connection cannot keep up are disconnected, so they cannot slow down the rest
 - a [benchmark with simulated players](./performance#many-players) who move and chat
 
+## A world to build in
+
+Finished on 30 December 2026, for the release after v0.2.0.
+
+- [natural terrain](./world) from a seed, with biomes, caves, ores and trees; the flat world is still there as a setting
+- breaking and placing blocks, with the speed, drops and shapes of the official game
+- items on the ground, the inventory, and what others hold and wear
+- health, hunger, eating, falling, drowning, dying and coming back
+- `/gamemode` for [operators](./world#game-mode)
+
 ## A home on the web
 
 - [kilomc.org](https://kilomc.org/) shows what Kilocore is, how fast it starts and how it compares to other servers

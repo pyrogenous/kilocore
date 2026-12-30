@@ -1,13 +1,14 @@
-//! Play state: Join Game, the flat world's chunks around the player, movement and
-//! Keep-Alive, chat and commands. One task per player; the world itself is shared and
-//! immutable, and [`crate::players`] shows players to each other.
+//! Play state: Join Game, the chunks around the player, movement and Keep-Alive, chat
+//! and commands. One task per player. It reads packets and streams chunks; what a
+//! player does to the world and to others goes to the hub in [`crate::players`].
 
 use crate::config;
 use crate::login::LoginSettings;
+use crate::mechanics::survival;
 use crate::net::buf::Body;
-use crate::net::chunk::FlatChunk;
 use crate::net::compression::Prebuilt;
 use crate::net::conn::Conn;
+use crate::net::game::{self, Action};
 use crate::net::login::Profile;
 use crate::net::nbt;
 use crate::net::packets::split_id;
@@ -15,18 +16,19 @@ use crate::net::play::{self as pkt, GameMode, JoinGame, Move, Pose, Serverbound}
 use crate::net::versions::{self, Version};
 use crate::players::{MSG_SLOW, Membership};
 use crate::text;
+use crate::world::{ChunkPos, Encoded, Maker, SEA_LEVEL, World};
 use bytes::Bytes;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Flush the send buffer once this much is queued while streaming chunks, so a
 /// join does not grow the buffer to the size of every chunk at once.
-const FLUSH_AT: usize = 64 * 1024;
+const FLUSH_AT: usize = 8 * 1024;
 
 /// How long a kicked client gets to receive the reason.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -41,11 +43,23 @@ const CHAT_BURST: f32 = 10.0;
 /// Lines dropped in a row for being too fast before the player is kicked.
 const CHAT_STRIKES: u32 = 20;
 
-const COMMANDS: [(&str, &str); 3] = [
-    ("help", "show this list"),
-    ("list", "show who is online"),
-    ("ping", "show your connection's delay"),
+/// Name, words that can follow, explanation.
+const COMMANDS: [(&str, &[&str], &str); 4] = [
+    ("help", &[], "show this list"),
+    ("list", &[], "show who is online"),
+    ("ping", &[], "show your connection's delay"),
+    // For operators only: last, so the others are the ones before it.
+    (
+        "gamemode",
+        &["survival", "creative", "adventure", "spectator"],
+        "change your game mode, or that of the player named after it",
+    ),
 ];
+
+/// The commands a player can use.
+fn commands(operator: bool) -> &'static [(&'static str, &'static [&'static str], &'static str)] {
+    &COMMANDS[..COMMANDS.len() - !operator as usize]
+}
 
 pub struct PlaySettings {
     pub view_distance: i32,
@@ -54,13 +68,7 @@ pub struct PlaySettings {
     keep_alive_timeout: Duration,
     pub max_players: i32,
     /// Per Play protocol, built on the first join with it.
-    cache: [OnceLock<Cache>; versions::COUNT],
-}
-
-/// Packets that are the same for every player of one protocol.
-struct Cache {
-    chunk: FlatChunk,
-    tags: Prebuilt,
+    tags: [OnceLock<Prebuilt>; versions::COUNT],
 }
 
 impl PlaySettings {
@@ -76,33 +84,13 @@ impl PlaySettings {
             keep_alive_interval: Duration::from_millis(world.keep_alive_interval_ms.max(1000)),
             keep_alive_timeout: Duration::from_millis(world.keep_alive_timeout_ms.max(2000)),
             max_players,
-            cache: Default::default(),
+            tags: Default::default(),
         }
-    }
-
-    fn cache(&self, v: &Version) -> &Cache {
-        self.cache[v.index()].get_or_init(|| {
-            let b = v.data.blocks;
-            let biomes = v.data.registry("minecraft:worldgen/biome");
-            let plains = biomes
-                .and_then(|r| r.index_of("minecraft:plains"))
-                .unwrap_or(0);
-            Cache {
-                chunk: FlatChunk::new(
-                    v.data.ids.chunk,
-                    &[b.bedrock, b.dirt, b.dirt, b.grass_block],
-                    b.air,
-                    plains,
-                    v.layout.bitset_as_bytes,
-                ),
-                tags: Prebuilt::new(v.data.tags.to_vec()),
-            }
-        })
     }
 
     /// Update Tags (Configuration) for this protocol; its packet id goes in the head.
     pub fn tags(&self, v: &Version) -> &Prebuilt {
-        &self.cache(v).tags
+        self.tags[v.index()].get_or_init(|| Prebuilt::new(v.data.tags.to_vec()))
     }
 
     #[cfg(test)]
@@ -113,8 +101,13 @@ impl PlaySettings {
             keep_alive_interval,
             keep_alive_timeout: keep_alive_interval * 3,
             max_players: 20,
-            cache: Default::default(),
+            tags: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_game_mode(&mut self, mode: GameMode) {
+        self.game_mode = mode;
     }
 }
 
@@ -135,6 +128,14 @@ pub struct Player {
 }
 
 impl Player {
+    fn at(pos: [f64; 3]) -> Self {
+        Self {
+            pos,
+            rot: [0.0, 0.0],
+            on_ground: true,
+        }
+    }
+
     pub fn apply(&mut self, m: &Move) {
         if let Some(p) = m.pos {
             self.pos = p;
@@ -252,9 +253,13 @@ struct Session<'a> {
     body: Body,
     v: &'static Version,
     s: &'a PlaySettings,
-    world: &'a FlatChunk,
+    world: Arc<World>,
+    maker: Arc<Maker>,
     /// Set once the player is in the world with the others.
     member: Option<Membership>,
+    /// The last teleport, and the one the client has not confirmed yet.
+    teleports: i32,
+    teleport: Option<i32>,
 }
 
 impl Session<'_> {
@@ -325,8 +330,24 @@ impl Session<'_> {
                     self.tell(&json!(text));
                 }
                 "help" => {
-                    for (name, what) in COMMANDS {
+                    for (name, _, what) in commands(m.operator) {
                         self.tell(&json!(format!("/{name}: {what}")));
+                    }
+                }
+                "gamemode" if m.operator => {
+                    let mut words = line.split(' ').skip(1);
+                    let mode = words.next().and_then(|w| {
+                        let all = GameMode::ALL.into_iter();
+                        all.into_iter().find(|m| m.name() == w)
+                    });
+                    match (mode, words.next(), words.next()) {
+                        (Some(mode), target, None) => {
+                            m.game_mode_command(mode, target.map(str::to_owned));
+                        }
+                        _ => self.tell(&json!({
+                            "text": "Usage: /gamemode survival|creative|adventure|spectator [player]",
+                            "color": "red"
+                        })),
                     }
                 }
                 _ => self.tell(
@@ -337,9 +358,53 @@ impl Session<'_> {
         self.flush().await
     }
 
-    fn queue_chunk(&mut self, x: i32, z: i32) {
-        let (head, n) = self.world.head(x, z);
-        self.conn.queue_prebuilt(&head[..n], self.world.body());
+    /// Queues a chunk's packet. While it is being made, what the others do goes out.
+    async fn queue_chunk(&mut self, at: ChunkPos, batch: &mut VecDeque<Bytes>) -> io::Result<()> {
+        // Asked again each time: a block may have changed while the packet was made.
+        while !self.queue_ready(at) {
+            let done = self.maker.request(self.v, at);
+            loop {
+                let outbox = async {
+                    match &self.member {
+                        Some(m) => m.outbox.wait().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    _ = done.acquire() => break,
+                    () = outbox => self.send_outbox(batch).await?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn queue_ready(&mut self, at: ChunkPos) -> bool {
+        match self.world.ready(self.v, at) {
+            Some(Encoded::Shared(c)) => {
+                let (head, n) = c.head(at);
+                self.conn.queue_prebuilt(&head[..n], c.body());
+            }
+            Some(Encoded::Framed(f)) => self.conn.queue_framed(&f),
+            None => return false,
+        }
+        true
+    }
+
+    /// Puts the player somewhere; their movement is ignored until they confirm.
+    fn teleport(&mut self, player: &Player) {
+        self.teleports = self.teleports.wrapping_add(1);
+        self.teleport = Some(self.teleports);
+        let [yaw, pitch] = player.rot;
+        pkt::player_position(
+            &mut self.body,
+            self.v,
+            self.teleports,
+            player.pos,
+            yaw,
+            pitch,
+        );
+        self.conn.queue(self.body.as_bytes());
     }
 
     /// Sends the chunks of the square around `center` that are not in the square
@@ -369,21 +434,30 @@ impl Session<'_> {
 
         pkt::chunk_batch_start(&mut self.body, self.v);
         self.conn.queue(self.body.as_bytes());
-        let mut sent = 0;
         // Rings of growing distance: the player's own chunk first.
-        for ring in 0..=r {
-            for x in center.0 - ring..=center.0 + ring {
-                for z in center.1 - ring..=center.1 + ring {
-                    let on_ring = (x - center.0).abs() == ring || (z - center.1).abs() == ring;
-                    if !on_ring || old.is_some_and(|o| inside(o, (x, z))) {
-                        continue;
-                    }
-                    self.queue_chunk(x, z);
-                    sent += 1;
-                    if self.conn.pending() >= FLUSH_AT {
-                        self.flush().await?;
-                    }
-                }
+        let new: Vec<ChunkPos> = (0..=r)
+            .flat_map(|ring| {
+                let side = -ring..=ring;
+                side.clone()
+                    .flat_map(move |x| side.clone().map(move |z| (x, z)))
+                    .filter(move |(x, z)| x.abs().max(z.abs()) == ring)
+                    .map(|(x, z)| (center.0 + x, center.1 + z))
+                    .filter(|at| !old.is_some_and(|o| inside(o, *at)))
+            })
+            .collect();
+        for &at in &new {
+            if self.world.ready(self.v, at).is_none() {
+                self.maker.request(self.v, at);
+            }
+        }
+        let (mut sent, mut batch) = (0, VecDeque::new());
+        for at in new {
+            self.queue_chunk(at, &mut batch).await?;
+            sent += 1;
+            if self.conn.pending() >= FLUSH_AT {
+                // What the others do in the meantime must not pile up. A change to a
+                // chunk not sent yet is part of it by the time it is queued.
+                self.send_outbox(&mut batch).await?;
             }
         }
         pkt::chunk_batch_finished(&mut self.body, self.v, sent);
@@ -418,8 +492,11 @@ pub async fn run(
         body: Body::with_capacity(256),
         v,
         s,
-        world: &s.cache(v).chunk,
+        world: settings.players.world.clone(),
+        maker: settings.players.maker.clone(),
         member: None,
+        teleports: 0,
+        teleport: None,
     };
     let result = play(&mut ses, peer, profile, settings).await;
     // Off the player list at once, not after waiting for the client to hang up.
@@ -457,29 +534,33 @@ async fn play(
         .and_then(|r| r.index_of("minecraft:overworld"))
         .ok_or_else(|| invalid("no overworld dimension type"))?;
     let entity_id = settings.players.next_entity_id();
-    let join = JoinGame {
+    let mut join = JoinGame {
         entity_id,
         max_players: s.max_players,
         view_distance: s.view_distance,
         game_mode: s.game_mode,
         dimension_type,
         dimension: "minecraft:overworld",
-        sea_level: 63,
+        sea_level: SEA_LEVEL,
+        flat: ses.world.is_flat(),
         online_mode: settings.online_mode,
     };
     pkt::login(&mut ses.body, v, &join);
     ses.conn.queue(ses.body.as_bytes());
-    pkt::commands(&mut ses.body, v, &COMMANDS.map(|(name, _)| name));
+    let words: Vec<_> = commands(settings.players.is_operator(&profile.name))
+        .iter()
+        .map(|(name, words, _)| (*name, *words))
+        .collect();
+    pkt::commands(&mut ses.body, v, &words);
     ses.conn.queue(ses.body.as_bytes());
 
-    let mut player = Player {
-        pos: [0.5, ses.world.surface_y as f64, 0.5],
-        rot: [0.0, 0.0],
-        on_ground: true,
-    };
-    let mut teleport: Option<i32> = Some(1);
-    pkt::player_position(&mut ses.body, v, 1, player.pos, 0.0, 0.0);
-    ses.conn.queue(ses.body.as_bytes());
+    // Looking for a place to stand takes a moment the first time.
+    let world = ses.world.clone();
+    let spawn = tokio::task::spawn_blocking(move || world.spawn()).await?;
+    let mut player = Player::at(spawn);
+    ses.teleport(&player);
+    // Changes from here on may be missing in the chunks sent below; the hub looks.
+    let seen = ses.world.revision();
     pkt::game_event(&mut ses.body, v, pkt::EVENT_LEVEL_CHUNKS_LOAD_START, 0.0);
     ses.conn.queue(ses.body.as_bytes());
     let started = Instant::now();
@@ -493,11 +574,14 @@ async fn play(
         (2 * s.view_distance + 1).pow(2),
         started.elapsed()
     );
-    ses.member = Some(
-        settings
-            .players
-            .join(entity_id, profile, v, s.game_mode, player.pose()),
-    );
+    ses.member =
+        Some(
+            settings
+                .players
+                .join(entity_id, profile, v, s.game_mode, player.pose(), seen),
+        );
+    // Blocks fallen since the last time on the ground.
+    let mut fallen = 0.0f64;
 
     let mut ticker = tokio::time::interval(s.keep_alive_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -508,7 +592,13 @@ async fn play(
     let mut batch = VecDeque::new();
 
     loop {
-        let Session { conn, member, .. } = &mut *ses;
+        let Session {
+            conn,
+            member,
+            world,
+            teleport,
+            ..
+        } = &mut *ses;
         let Some(member) = member else {
             return Ok(player);
         };
@@ -530,8 +620,8 @@ async fn play(
                     Err(pkt::MoveError::InvalidValue) => return Err(kick(MSG_INVALID_MOVE)),
                     Err(e) => return Err(invalid(e)),
                     Ok(Serverbound::AcceptTeleport(id)) => {
-                        if teleport == Some(id) {
-                            teleport = None;
+                        if *teleport == Some(id) {
+                            *teleport = None;
                         }
                     }
                     Ok(Serverbound::KeepAlive(id)) => match keep_alive.take() {
@@ -547,9 +637,30 @@ async fn play(
                     },
                     // Until the client confirms the spawn teleport, its movement still
                     // refers to where it was before: ignore it, like vanilla.
-                    Ok(Serverbound::Move(m)) if teleport.is_none() => {
+                    Ok(Serverbound::Move(m)) if teleport.is_none() && !member.is_dead() => {
+                        let was = player;
                         player.apply(&m);
+                        if member.game_mode().is_mortal() {
+                            if survival::is_too_fast(was.pos, player.pos) {
+                                player = was;
+                                ses.teleport(&player);
+                                ses.flush().await?;
+                                continue;
+                            }
+                            fallen = (fallen + was.pos[1] - player.pos[1]).max(0.0);
+                            if fallen > 0.0 && survival::breaks_fall(world, player.pos) {
+                                fallen = 0.0;
+                            }
+                        } else {
+                            fallen = 0.0;
+                        }
                         member.set_pose(player.pose());
+                        if player.on_ground && fallen > 0.0 {
+                            if fallen > 1.0 {
+                                member.landed(fallen as f32);
+                            }
+                            fallen = 0.0;
+                        }
                         let now = player.chunk();
                         if now != center {
                             ses.stream_chunks(Some(center), now).await?;
@@ -558,6 +669,31 @@ async fn play(
                     }
                     Ok(Serverbound::Chat(line)) => ses.say(line, false, &mut limit).await?,
                     Ok(Serverbound::Command(line)) => ses.say(line, true, &mut limit).await?,
+                    Ok(Serverbound::Act(Action::Respawn)) => {
+                        if member.is_dead() {
+                            // It may have changed since they joined.
+                            join.game_mode = member.game_mode();
+                            game::respawn(&mut ses.body, v, &join);
+                            ses.conn.queue(ses.body.as_bytes());
+                            player = Player::at(spawn);
+                            fallen = 0.0;
+                            ses.teleport(&player);
+                            let start = pkt::EVENT_LEVEL_CHUNKS_LOAD_START;
+                            pkt::game_event(&mut ses.body, v, start, 0.0);
+                            ses.conn.queue(ses.body.as_bytes());
+                            if let Some(m) = &ses.member {
+                                // Block changes near the new place count from now on.
+                                m.set_pose(player.pose());
+                            }
+                            center = player.chunk();
+                            ses.stream_chunks(None, center).await?;
+                            if let Some(m) = &ses.member {
+                                m.set_dead(false);
+                                m.act(Action::Respawn).await;
+                            }
+                        }
+                    }
+                    Ok(Serverbound::Act(action)) => member.act(action).await,
                     Ok(Serverbound::Move(_) | Serverbound::Other(_)) => {}
                 }
             }

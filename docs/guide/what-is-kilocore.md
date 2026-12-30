@@ -8,18 +8,20 @@ Kilocore is a server for Minecraft: Java Edition, written from scratch in Rust. 
 
 The idea is simple: a Minecraft server should not need gigabytes of memory to sit there waiting for players.
 
-- **It is small.** An empty server uses about 6 MiB of memory, and the program is a single file of about 3.4 MiB.
+- **It is small.** An empty server uses about 6 MiB of memory, and the program is a single file of about 3.8 MiB.
 - **It starts right away.** It answers its first player about 14 milliseconds after you launch it.
 - **It rests when you do.** With nobody connected, CPU use is close to zero.
 - **There is nothing to install.** No Java, no libraries. Download one file and run it.
 
-![Standing in a Kilocore world in Minecraft 26.2](/images/in-world.webp)
+![Standing in a Kilocore world in Minecraft 26.2](/images/terrain.webp)
 
 ## What works today
 
 - Your server shows up in the multiplayer list, with a colorful message and an icon.
 - Players log in with their real Minecraft account, over an encrypted connection.
-- They join a flat world, see each other, and can walk and fly around in it.
+- They join a [generated world](./world) with forests, mountains, seas and caves, or a flat one.
+- They can break and place blocks, collect and carry items, eat, get hurt and come back to life.
+- They see each other and what everyone builds.
 - They can [chat](./chat), and the player list shows who is online.
 - The server tells you when a new version is out, and can update itself.
 
@@ -27,9 +29,10 @@ The idea is simple: a Minecraft server should not need gigabytes of memory to si
 
 Kilocore is young, and it is better you hear this now than after inviting your friends:
 
-- **Nothing is saved.** Everyone starts at the same spot each time they join. This is what we are working on next.
-- **You cannot build.** The server ignores broken and placed blocks.
-- There are no mobs, plugins or generated terrain, and no commands for administrators.
+- **Nothing is saved.** What players built and carried is gone when the server stops. This is what we are working on next.
+- **It is not full survival.** There is no crafting, no chests or furnaces that open, no mobs and no fighting.
+- **The world stands still.** Water does not flow, sand does not fall, crops do not grow, redstone does nothing and it is always day.
+- There are no plugins, and `/gamemode` is the only command for administrators.
 
 The [milestones](./milestones) show what comes next.
 

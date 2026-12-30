@@ -27,8 +27,13 @@ Hold <kbd>Tab</kbd> to see everyone's name and how good their connection is.
 | `/help` | Shows the commands. |
 | `/list` | Shows how many players are online, and their names. |
 | `/ping` | Shows the delay between you and the server. |
+| `/gamemode <mode> [player]` | Changes your game mode, or that of another player. Only for operators. |
 
-Everyone can use them. There are no commands for administrators yet, such as kicking or banning someone.
+Operators are the players listed under [`operators`](./configuration#world) in the settings. There are no other commands for administrators yet, such as kicking or banning someone.
+
+::: warning Offline mode
+With `online_mode = false` nobody's name is checked, so anyone can join as one of your operators. Leave the list empty on such a server unless a proxy checks the players.
+:::
 
 ## Limits
 

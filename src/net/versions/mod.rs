@@ -63,17 +63,41 @@ pub struct Ids {
     pub sb_chat: i32,
     pub sb_command: i32,
     pub sb_command_signed: i32,
-}
-
-/// Default block state IDs of the blocks the flat world uses.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy)]
-pub struct Blocks {
-    pub air: i32,
-    pub bedrock: i32,
-    pub dirt: i32,
-    pub grass_block: i32,
-    pub stone: i32,
+    pub respawn: i32,
+    pub block_update: i32,
+    pub block_changed_ack: i32,
+    pub block_destruction: i32,
+    pub level_event: i32,
+    pub container_set_content: i32,
+    pub container_set_slot: i32,
+    pub set_cursor_item: i32,
+    pub set_held_slot: i32,
+    pub set_equipment: i32,
+    pub set_health: i32,
+    pub set_experience: i32,
+    pub set_entity_motion: i32,
+    pub take_item_entity: i32,
+    pub damage_event: i32,
+    pub entity_event: i32,
+    pub player_combat_kill: i32,
+    pub player_abilities: i32,
+    pub sb_player_action: i32,
+    pub sb_player_command: i32,
+    pub sb_player_abilities: i32,
+    pub sb_use_item: i32,
+    pub sb_use_item_on: i32,
+    pub sb_set_carried_item: i32,
+    pub sb_set_creative_mode_slot: i32,
+    pub sb_container_click: i32,
+    pub sb_container_close: i32,
+    pub sb_client_command: i32,
+    pub sb_change_game_mode: i32,
+    pub sb_pick_item_from_block: i32,
+    pub sb_player_input: i32,
+    /// `swing_animation` in 26.3, `animate` before.
+    pub swing: i32,
+    /// `punch` in 26.3, `swing` before.
+    pub sb_swing: i32,
 }
 
 #[derive(Debug)]
@@ -97,13 +121,50 @@ pub struct Data {
     pub tags: &'static [u8],
     pub name: &'static str,
     pub ids: Ids,
-    pub blocks: Blocks,
-    /// `minecraft:player` in the entity type registry.
+    /// `minecraft:player` and `minecraft:item` in the entity type registry.
     pub player_entity: i32,
+    pub item_entity: i32,
+    pub state_count: i32,
+    /// How this version's IDs differ from the ones the server uses, which are those of
+    /// the newest version: `(first, first here)`, an ID belongs to the last pair at or
+    /// before it. Empty: no difference.
+    pub states: &'static [(u16, u16)],
+    pub items: &'static [(u16, u16)],
+    /// Back from this version's items: `(first here, count, first)`.
+    pub items_back: &'static [(u16, u16, u16)],
     pub registries: &'static [Registry],
 }
 
+fn translate(ranges: &[(u16, u16)], id: u16) -> i32 {
+    match ranges.partition_point(|r| r.0 <= id) {
+        0 => id as i32,
+        i => ranges[i - 1].1 as i32 + (id - ranges[i - 1].0) as i32,
+    }
+}
+
 impl Data {
+    /// This version's ID of a block state.
+    pub fn state(&self, id: u16) -> i32 {
+        translate(self.states, id)
+    }
+
+    /// This version's ID of an item.
+    pub fn item(&self, id: u16) -> i32 {
+        translate(self.items, id)
+    }
+
+    /// The server's ID of an item a client of this version sent. The result is only
+    /// valid if the client's was; with no ranges, that is for the caller to check.
+    pub fn item_back(&self, id: i32) -> Option<u16> {
+        let id = u16::try_from(id).ok()?;
+        if self.items_back.is_empty() {
+            return Some(id);
+        }
+        let i = self.items_back.partition_point(|r| r.0 <= id);
+        let &(first, count, to) = self.items_back.get(i.checked_sub(1)?)?;
+        (id - first < count).then(|| to + (id - first))
+    }
+
     pub fn registry(&self, id: &str) -> Option<&Registry> {
         self.registries.iter().find(|r| r.id == id)
     }
@@ -126,6 +187,9 @@ pub struct Layout {
     /// number of path steps) before the values instead of a Boolean at the end, and
     /// Entity Position Sync has a path instead of a position and a velocity.
     pub entity_path: bool,
+    /// 26.3: Player Action has "change destroy direction" as action 1, moving the
+    /// others up, and a swing carries its animation instead of an action number.
+    pub new_actions: bool,
 }
 
 #[derive(Debug)]
@@ -155,6 +219,7 @@ static VERSIONS: [Version; COUNT] = [
             bitset_as_bytes: false,
             login_has_online_mode: false,
             entity_path: false,
+            new_actions: false,
         },
     },
     Version {
@@ -166,6 +231,7 @@ static VERSIONS: [Version; COUNT] = [
             bitset_as_bytes: false,
             login_has_online_mode: true,
             entity_path: false,
+            new_actions: false,
         },
     },
     Version {
@@ -177,6 +243,7 @@ static VERSIONS: [Version; COUNT] = [
             bitset_as_bytes: true,
             login_has_online_mode: true,
             entity_path: true,
+            new_actions: true,
         },
     },
 ];
@@ -208,7 +275,18 @@ mod tests {
             assert!(dims.index_of("minecraft:overworld").is_some());
             let biomes = d.registry("minecraft:worldgen/biome").unwrap();
             assert!(biomes.index_of("minecraft:plains").is_some());
-            assert_eq!(d.blocks.air, 0);
+            assert_eq!(d.state(0), 0, "air");
+            for id in 0..35_723 {
+                assert!(d.state(id) < d.state_count);
+            }
+            for id in 0..1658 {
+                let there = d.item(id);
+                // Items this version lacks are shown as another one; all others
+                // come back unchanged.
+                let back = d.item_back(there).unwrap();
+                assert!(back == id || d.item(back) == there);
+            }
+            assert_eq!(d.item_back(-1), None);
             assert!(d.tags.len() > 10_000, "{} has tags", d.name);
         }
         assert!(get(774).is_none());
@@ -226,5 +304,14 @@ mod tests {
         assert_eq!(ids.sb_move_pos, 0x1E);
         assert_eq!(ids.cfg_finish, 0x03);
         assert_eq!(ids.cfg_registry_data, 0x07);
+    }
+
+    #[test]
+    fn older_ids_match_their_reports() {
+        // From each version's own `blocks.json` and `registries.json` report.
+        let (old, new) = (get(775).unwrap().data, get(777).unwrap().data);
+        assert_eq!((old.state_count, new.state_count), (29_873, 35_723));
+        assert_eq!((old.item_entity, new.item_entity), (71, 72));
+        assert_eq!(old.item_back(1506), None, "one past its last item");
     }
 }

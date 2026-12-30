@@ -4,6 +4,7 @@ pub mod compression;
 pub mod conn;
 pub mod crypto;
 pub mod frame;
+pub mod game;
 pub mod login;
 pub mod nbt;
 pub mod packets;

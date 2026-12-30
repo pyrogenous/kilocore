@@ -13,6 +13,14 @@ mod multiplayer;
 /// 26.3, the newest layout: Session ID in Login Success and shifted config IDs.
 const PROTOCOL: i32 = 777;
 
+fn flat_world() -> config::World {
+    config::World {
+        generator: config::Generator::Flat,
+        operators: vec!["Admin".into()],
+        ..Default::default()
+    }
+}
+
 fn settings(online: bool, threshold: i32, session_server: &str) -> LoginSettings {
     LoginSettings::new(
         &config::Login {
@@ -22,6 +30,7 @@ fn settings(online: bool, threshold: i32, session_server: &str) -> LoginSettings
             session_server: session_server.into(),
             disconnect_message: "&aBye".into(),
         },
+        &flat_world(),
         crate::play::PlaySettings::for_tests(2, Duration::from_secs(10)),
     )
 }
@@ -163,6 +172,12 @@ struct InWorld {
 /// Configuration with registries, Finish Configuration, then the start of Play:
 /// Join Game, the spawn position, "waiting for chunks" and the first chunk batch.
 async fn join_world(c: &mut Conn, protocol: i32, view: i32) -> InWorld {
+    let w = join_any_world(c, protocol, view).await;
+    assert_eq!(w.spawn, [0.5, -60.0, 0.5], "standing on the grass layer");
+    w
+}
+
+async fn join_any_world(c: &mut Conn, protocol: i32, view: i32) -> InWorld {
     configure_until_known_packs(c, protocol, true).await;
     let v = versions::get(protocol).unwrap();
     let ids = v.data.ids;
@@ -204,15 +219,15 @@ async fn join_world(c: &mut Conn, protocol: i32, view: i32) -> InWorld {
     let mut r = Reader::new(&data);
     let teleport_id = r.varint().unwrap();
     let spawn = [r.f64().unwrap(), r.f64().unwrap(), r.f64().unwrap()];
-    assert_eq!(spawn, [0.5, -60.0, 0.5], "standing on the grass layer");
 
     let (id, data) = recv(c).await;
     assert_eq!(id, ids.game_event);
     assert_eq!(data[0], play_pkt::EVENT_LEVEL_CHUNKS_LOAD_START);
 
-    let chunks = expect_chunks(c, v, (0, 0)).await;
+    let own = (spawn[0] as i32 >> 4, spawn[2] as i32 >> 4);
+    let chunks = expect_chunks(c, v, own).await;
     assert_eq!(chunks.len() as i32, (2 * view + 1).pow(2));
-    assert_eq!(chunks[0], (0, 0), "the player's chunk comes first");
+    assert_eq!(chunks[0], own, "the player's chunk comes first");
     InWorld {
         v,
         teleport_id,

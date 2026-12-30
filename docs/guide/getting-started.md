@@ -60,7 +60,7 @@ In Minecraft, open **Multiplayer**, choose **Add Server** and type `localhost` a
 
 ![The Add Server screen with localhost as the address](/images/add-server.webp)
 
-Choose **Done**, select your server and join. You land on a wide, flat field of grass, in creative mode. Double-tap the jump key to fly, and press <kbd>T</kbd> to [chat](./chat).
+Choose **Done**, select your server and join. You land in a freshly made world, in creative mode. Double-tap the jump key to fly, and press <kbd>T</kbd> to [chat](./chat).
 
 ## 4. Make it yours
 

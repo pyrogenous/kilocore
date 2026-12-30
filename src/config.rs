@@ -57,11 +57,19 @@ timeout_ms = 30000
 disconnect_message = "&eThis server needs Minecraft 26.1 or newer to join the world."
 
 [world]
-# 26.1 to 26.3 clients join a flat world: bedrock, two dirt and a grass layer.
+# "noise": natural terrain with biomes, caves, ores and trees.
+# "flat": bedrock, two layers of dirt and one of grass.
+generator = "noise"
+# The same seed always makes the same terrain. What players build is not saved yet:
+# a restart brings back the world as it was generated.
+seed = 0
 # Chunks sent around the player, in each direction (2 to 32).
 view_distance = 6
 # survival, creative, adventure or spectator.
 game_mode = "creative"
+# Names of players who may use /gamemode. With online_mode = false anyone can join
+# under these names.
+operators = []
 # Keep-Alive packets are sent this often; a client that does not answer within
 # keep_alive_timeout_ms is disconnected.
 keep_alive_interval_ms = 10000
@@ -154,9 +162,19 @@ pub enum GameMode {
     Spectator,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Generator {
+    Noise,
+    Flat,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct World {
+    pub generator: Generator,
+    pub seed: i64,
+    pub operators: Vec<String>,
     pub view_distance: u8,
     pub game_mode: GameMode,
     pub keep_alive_interval_ms: u64,
@@ -166,6 +184,9 @@ pub struct World {
 impl Default for World {
     fn default() -> Self {
         Self {
+            generator: Generator::Noise,
+            seed: 0,
+            operators: Vec::new(),
             view_distance: 6,
             game_mode: GameMode::Creative,
             keep_alive_interval_ms: 10_000,
@@ -206,9 +227,19 @@ impl Config {
         let text = match fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::write(path, DEFAULT_CONFIG)?;
+                // Every new server gets its own world.
+                let mut seed = [0; 4];
+                let text = match getrandom::fill(&mut seed) {
+                    Ok(()) => DEFAULT_CONFIG.replacen(
+                        "seed = 0",
+                        &format!("seed = {}", i32::from_ne_bytes(seed)),
+                        1,
+                    ),
+                    Err(_) => DEFAULT_CONFIG.to_owned(),
+                };
+                fs::write(path, &text)?;
                 tracing::info!("wrote default config to {}", path.display());
-                DEFAULT_CONFIG.to_owned()
+                text
             }
             Err(e) => return Err(e),
         };
@@ -241,6 +272,8 @@ mod tests {
         assert_eq!(cfg.login.compression_threshold, 256);
         assert_eq!(cfg.world.view_distance(), 6);
         assert_eq!(cfg.world.game_mode, GameMode::Creative);
+        assert_eq!((cfg.world.generator, cfg.world.seed), (Generator::Noise, 0));
+        assert!(cfg.world.operators.is_empty());
         assert_eq!(
             (cfg.status.max_players, cfg.status.online_players),
             (20, None)
@@ -256,6 +289,9 @@ mod tests {
         assert_eq!(cfg.world.view_distance(), 6);
         let far: World = toml::from_str("view_distance = 200\ngame_mode = \"spectator\"").unwrap();
         assert_eq!(far.view_distance(), 32);
+        let flat: World = toml::from_str("generator = \"flat\"\nseed = -5").unwrap();
+        assert_eq!((flat.generator, flat.seed), (Generator::Flat, -5));
+        assert!(toml::from_str::<World>("generator = \"void\"").is_err());
         assert_eq!(far.game_mode, GameMode::Spectator);
         assert!(toml::from_str::<World>("game_mode = \"god\"").is_err());
     }

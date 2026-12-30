@@ -15,6 +15,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod tables;
+use tables::{CANONICAL, Tags};
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// The `.minecraft` folder.
@@ -342,23 +345,126 @@ const PACKETS: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
-/// Blocks the flat world is made of: (field, block id). Their default states are used.
-const BLOCKS: &[(&str, &str)] = &[
-    ("air", "minecraft:air"),
-    ("bedrock", "minecraft:bedrock"),
-    ("dirt", "minecraft:dirt"),
-    ("grass_block", "minecraft:grass_block"),
-    ("stone", "minecraft:stone"),
+/// More Play packets, whose field is their name: with `sb_` in front for serverbound.
+const PLAY_CLIENTBOUND: &[&str] = &[
+    "respawn",
+    "block_update",
+    "block_changed_ack",
+    "block_destruction",
+    "level_event",
+    "container_set_content",
+    "container_set_slot",
+    "set_cursor_item",
+    "set_held_slot",
+    "set_equipment",
+    "set_health",
+    "set_experience",
+    "set_entity_motion",
+    "take_item_entity",
+    "damage_event",
+    "entity_event",
+    "player_combat_kill",
+    "player_abilities",
 ];
+const PLAY_SERVERBOUND: &[&str] = &[
+    "player_action",
+    "player_command",
+    "player_abilities",
+    "use_item",
+    "use_item_on",
+    "set_carried_item",
+    "set_creative_mode_slot",
+    "container_click",
+    "container_close",
+    "client_command",
+    "change_game_mode",
+    "pick_item_from_block",
+    "player_input",
+];
+/// Packets that were renamed: (field, direction, names from new to old).
+const PLAY_RENAMED: &[(&str, &str, &[&str])] = &[
+    ("swing", "clientbound", &["swing_animation", "animate"]),
+    ("sb_swing", "serverbound", &["punch", "swing"]),
+];
+
+/// What the vanilla data generator reports about one version.
+struct Reports {
+    dir: PathBuf,
+    packets: Value,
+    blocks: Value,
+    builtin: Value,
+}
+
+impl Reports {
+    fn run(java: &Path, mc: &Path, version: &str, dir: PathBuf) -> Result<Self> {
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let args = ["net.minecraft.data.Main", "--reports", "--output"].map(PathBuf::from);
+        run_java(
+            java,
+            mc,
+            version,
+            &dir,
+            args.into_iter().chain([dir.clone()]),
+        )?;
+        let read = |name: &str| -> Result<Value> {
+            Ok(serde_json::from_slice(&fs::read(
+                dir.join("reports").join(name),
+            )?)?)
+        };
+        Ok(Self {
+            packets: read("packets.json")?,
+            blocks: read("blocks.json")?,
+            builtin: read("registries.json")?,
+            dir,
+        })
+    }
+}
+
+/// Runs a class or source file with a version's client on the classpath.
+fn run_java(
+    java: &Path,
+    mc: &Path,
+    version: &str,
+    cwd: &Path,
+    args: impl Iterator<Item = PathBuf>,
+) -> Result<()> {
+    let vdir = mc.join("versions").join(version);
+    let meta = vdir.join(format!("{version}.json"));
+    let meta: Value = serde_json::from_slice(
+        &fs::read(&meta).with_context(|| format!("reading {}", meta.display()))?,
+    )?;
+    let cp = classpath(mc, &meta, &vdir.join(format!("{version}.jar")))?;
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let joined = cp
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(sep);
+    let out = Command::new(java)
+        .arg("-cp")
+        .arg(&joined)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .with_context(|| format!("starting {}", java.display()))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let tail: Vec<&str> = err.lines().rev().take(8).collect();
+        bail!(
+            "data generator failed ({}):\n{}",
+            out.status,
+            tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+        );
+    }
+    Ok(())
+}
 
 /// Runs the whole generation; `log` receives progress lines.
 pub fn run(opts: &Options, log: &mut dyn FnMut(String)) -> Result<()> {
     let vdir = opts.minecraft_dir.join("versions").join(&opts.version);
     let jar_path = vdir.join(format!("{}.jar", opts.version));
-    let meta_path = vdir.join(format!("{}.json", opts.version));
-    let meta: Value = serde_json::from_slice(
-        &fs::read(&meta_path).with_context(|| format!("reading {}", meta_path.display()))?,
-    )?;
 
     let mut jar = zip::ZipArchive::new(
         fs::File::open(&jar_path).with_context(|| format!("opening {}", jar_path.display()))?,
@@ -377,42 +483,14 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(String)) -> Result<()> {
     })?;
 
     let tmp = std::env::temp_dir().join(format!("kilotools-datagen-{protocol}"));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp)?;
-    let cp = classpath(&opts.minecraft_dir, &meta, &jar_path)?;
-    log(format!(
-        "running the vanilla data generator ({} jars)",
-        cp.len()
-    ));
-    let sep = if cfg!(windows) { ";" } else { ":" };
-    let joined = cp
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(sep);
-    let out = Command::new(&opts.java)
-        .arg("-cp")
-        .arg(&joined)
-        .arg("net.minecraft.data.Main")
-        .arg("--reports")
-        .arg("--output")
-        .arg(&tmp)
-        .current_dir(&tmp)
-        .output()
-        .with_context(|| format!("starting {}", opts.java.display()))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let tail: Vec<&str> = err.lines().rev().take(8).collect();
-        bail!(
-            "data generator failed ({}):\n{}",
-            out.status,
-            tail.into_iter().rev().collect::<Vec<_>>().join("\n")
-        );
-    }
-    let reports = tmp.join("reports");
-    let packets: Value = serde_json::from_slice(&fs::read(reports.join("packets.json"))?)?;
-    let blocks: Value = serde_json::from_slice(&fs::read(reports.join("blocks.json"))?)?;
-    let builtin: Value = serde_json::from_slice(&fs::read(reports.join("registries.json"))?)?;
+    log("running the vanilla data generator".to_owned());
+    let reports = Reports::run(&opts.java, &opts.minecraft_dir, &opts.version, tmp.clone())?;
+    let Reports {
+        packets,
+        blocks,
+        builtin,
+        ..
+    } = &reports;
 
     let mut ids = Vec::new();
     for &(field, state, dir, packet) in PACKETS {
@@ -421,20 +499,39 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(String)) -> Result<()> {
             .ok_or_else(|| anyhow!("{state}/{dir}/{packet} missing from packets.json"))?;
         ids.push((field, id));
     }
-    let mut states = Vec::new();
-    for &(field, block) in BLOCKS {
-        let id = blocks[block]["states"]
-            .as_array()
-            .and_then(|s| s.iter().find(|s| s["default"].as_bool() == Some(true)))
-            .and_then(|s| s["id"].as_i64())
-            .ok_or_else(|| anyhow!("{block} has no default state in blocks.json"))?;
-        states.push((field, id));
+    let mut more = Vec::new();
+    for (list, dir, prefix) in [
+        (PLAY_CLIENTBOUND, "clientbound", ""),
+        (PLAY_SERVERBOUND, "serverbound", "sb_"),
+    ] {
+        for packet in list {
+            let id = packets["play"][dir][format!("minecraft:{packet}")]["protocol_id"]
+                .as_i64()
+                .ok_or_else(|| anyhow!("play/{dir}/{packet} missing from packets.json"))?;
+            more.push((format!("{prefix}{packet}"), id));
+        }
     }
+    for (field, dir, names) in PLAY_RENAMED {
+        let id = names
+            .iter()
+            .find_map(|n| packets["play"][dir][format!("minecraft:{n}")]["protocol_id"].as_i64())
+            .ok_or_else(|| anyhow!("play/{dir}/{field} missing from packets.json"))?;
+        more.push(((*field).to_owned(), id));
+    }
+    ids.extend(more.iter().map(|(f, i)| (f.as_str(), *i)));
 
-    let player_entity =
-        builtin["minecraft:entity_type"]["entries"]["minecraft:player"]["protocol_id"]
+    let entity = |name: &str| {
+        builtin["minecraft:entity_type"]["entries"][name]["protocol_id"]
             .as_i64()
-            .ok_or_else(|| anyhow!("minecraft:player missing from registries.json"))?;
+            .ok_or_else(|| anyhow!("{name} missing from registries.json"))
+    };
+    let entities = [entity("minecraft:player")?, entity("minecraft:item")?];
+    let state_count: usize = blocks
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, b)| b["states"].as_array().map(Vec::len))
+        .sum();
 
     // Registry entries: every JSON file under data/minecraft/<registry>/ in the jar.
     let mut registries: BTreeMap<&str, Vec<String>> =
@@ -494,7 +591,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(String)) -> Result<()> {
             .collect();
         ids_by_registry.insert((*reg).to_owned(), m);
     }
-    let (tags, tag_count, dropped) = build_tags(&mut jar, &names, &ids_by_registry)?;
+    let (tags, tag_count, dropped, tag_ids) = build_tags(&mut jar, &names, &ids_by_registry)?;
     log(format!(
         "{tag_count} tags ({} bytes){}",
         tags.len(),
@@ -505,12 +602,32 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(String)) -> Result<()> {
         }
     ));
 
+    // The tables every protocol shares, or how this one's IDs differ from them.
+    let mut remap = tables::Remap {
+        states: Vec::new(),
+        items: Vec::new(),
+        items_back: Vec::new(),
+    };
+    if opts.version == CANONICAL {
+        write_tables(opts, &reports, &tag_ids, &mut jar, &names, log)?;
+    } else {
+        log(format!("comparing with {CANONICAL}"));
+        let main = Reports::run(
+            &opts.java,
+            &opts.minecraft_dir,
+            CANONICAL,
+            tmp.join(CANONICAL),
+        )?;
+        remap = tables::remap((&main.blocks, &main.builtin), (blocks, builtin), log)?;
+    }
+
     let src = render(
         protocol,
         &name,
         &ids,
-        &states,
-        player_entity,
+        entities,
+        state_count,
+        &remap,
         synced,
         &registries,
     );
@@ -530,6 +647,68 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(String)) -> Result<()> {
     Ok(())
 }
 
+/// Writes `src/data/tables.rs` from the canonical version.
+fn write_tables(
+    opts: &Options,
+    reports: &Reports,
+    tags: &Tags,
+    jar: &mut zip::ZipArchive<fs::File>,
+    names: &[String],
+    log: &mut dyn FnMut(String),
+) -> Result<()> {
+    let source = reports.dir.join("Extract.java");
+    fs::write(&source, include_str!("Extract.java"))?;
+    let extract = reports.dir.join("extract.tsv");
+    run_java(
+        &opts.java,
+        &opts.minecraft_dir,
+        &opts.version,
+        &reports.dir,
+        [source, extract.clone()].into_iter(),
+    )?;
+    let mut components = BTreeMap::new();
+    for e in fs::read_dir(reports.dir.join("reports/minecraft/components/item"))? {
+        let path = e?.path();
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            components.insert(stem.to_owned(), serde_json::from_slice(&fs::read(&path)?)?);
+        }
+    }
+    let mut loot = BTreeMap::new();
+    for path in names {
+        if let Some(stem) = path
+            .strip_prefix("data/minecraft/loot_table/blocks/")
+            .and_then(|p| p.strip_suffix(".json"))
+        {
+            loot.insert(
+                stem.to_owned(),
+                serde_json::from_str(&read_entry(jar, path)?)?,
+            );
+        }
+    }
+    let src = tables::render(
+        &tables::Input {
+            extract: &fs::read_to_string(&extract)?,
+            blocks: &reports.blocks,
+            tags,
+            components: &components,
+            loot: &loot,
+            version: &opts.version,
+        },
+        log,
+    )?;
+    // `out_dir` is src/net/versions.
+    let dir = opts.out_dir.join("../../data");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("tables.rs");
+    fs::write(&path, src)?;
+    let _ = Command::new("rustfmt")
+        .args(["--edition", "2024"])
+        .arg(&path)
+        .status();
+    log(format!("wrote {}", path.display()));
+    Ok(())
+}
+
 /// Tag name to its values as written: an entry or `#tag`, and whether it is required.
 type RawTags = BTreeMap<String, Vec<(String, bool)>>;
 
@@ -541,7 +720,7 @@ fn build_tags(
     jar: &mut zip::ZipArchive<fs::File>,
     names: &[String],
     ids: &BTreeMap<String, HashMap<String, i32>>,
-) -> Result<(Vec<u8>, usize, Vec<String>)> {
+) -> Result<(Vec<u8>, usize, Vec<String>, Tags)> {
     // registry -> tag name -> raw values
     let mut raw: BTreeMap<&str, RawTags> = BTreeMap::new();
     for path in names {
@@ -622,6 +801,7 @@ fn build_tags(
     let mut out = Vec::new();
     let mut count = 0;
     let mut dropped = Vec::new();
+    let mut all = Tags::new();
     varint(raw.len() as i32, &mut out);
     for (reg, tags) in &raw {
         string(&format!("minecraft:{reg}"), &mut out);
@@ -636,6 +816,9 @@ fn build_tags(
         varint(resolved.len() as i32, &mut out);
         for (name, entries) in resolved {
             count += 1;
+            all.entry((*reg).to_owned())
+                .or_default()
+                .insert(name.clone(), entries.clone());
             string(name, &mut out);
             varint(entries.len() as i32, &mut out);
             for e in entries {
@@ -643,7 +826,7 @@ fn build_tags(
             }
         }
     }
-    Ok((out, count, dropped))
+    Ok((out, count, dropped, all))
 }
 
 fn varint(v: i32, out: &mut Vec<u8>) {
@@ -708,12 +891,14 @@ fn classpath(mc: &Path, meta: &Value, jar: &Path) -> Result<Vec<PathBuf>> {
     Ok(cp)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render(
     protocol: i32,
     name: &str,
     ids: &[(&str, i64)],
-    states: &[(&str, i64)],
-    player_entity: i64,
+    [player, item]: [i64; 2],
+    state_count: usize,
+    remap: &tables::Remap,
     order: &[&str],
     registries: &BTreeMap<&str, Vec<String>>,
 ) -> String {
@@ -723,7 +908,7 @@ fn render(
         "//! Minecraft {name} (protocol {protocol}). Generated by `kilotools datagen` from the\n\
          //! vanilla client's data generator reports and data files. Do not edit by hand.\n"
     );
-    let _ = writeln!(s, "use super::{{Blocks, Data, Ids, Registry}};\n");
+    let _ = writeln!(s, "use super::{{Data, Ids, Registry}};\n");
     let _ = writeln!(s, "pub const DATA: Data = Data {{");
     let _ = writeln!(s, "    protocol: {protocol},");
     let _ = writeln!(s, "    tags: include_bytes!(\"v{protocol}_tags.bin\"),");
@@ -733,12 +918,12 @@ fn render(
         let _ = writeln!(s, "        {field}: 0x{id:02X},");
     }
     let _ = writeln!(s, "    }},");
-    let _ = writeln!(s, "    blocks: Blocks {{");
-    for (field, id) in states {
-        let _ = writeln!(s, "        {field}: {id},");
-    }
-    let _ = writeln!(s, "    }},");
-    let _ = writeln!(s, "    player_entity: {player_entity},");
+    let _ = writeln!(s, "    player_entity: {player},");
+    let _ = writeln!(s, "    item_entity: {item},");
+    let _ = writeln!(s, "    state_count: {state_count},");
+    let _ = writeln!(s, "    states: &{:?},", remap.states);
+    let _ = writeln!(s, "    items: &{:?},", remap.items);
+    let _ = writeln!(s, "    items_back: &{:?},", remap.items_back);
     let _ = writeln!(s, "    registries: &[");
     for reg in order {
         let entries = &registries[reg];

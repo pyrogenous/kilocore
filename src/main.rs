@@ -1,6 +1,10 @@
 mod config;
+mod data;
+mod entities;
 mod http;
+mod inventory;
 mod login;
+mod mechanics;
 mod net;
 mod play;
 mod players;
@@ -8,6 +12,7 @@ mod server;
 mod status;
 mod text;
 mod update;
+mod world;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -105,6 +110,7 @@ fn start(config_path: PathBuf, started: Instant) -> Result<(), Box<dyn std::erro
         status,
         login: login::LoginSettings::new(
             &cfg.login,
+            &cfg.world,
             play::PlaySettings::new(&cfg.world, cfg.status.max_players),
         ),
         timeout: Duration::from_millis(cfg.network.handshake_timeout_ms),

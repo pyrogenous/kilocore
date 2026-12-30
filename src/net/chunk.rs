@@ -1,9 +1,5 @@
 //! Chunk encoding for Level Chunk With Light (protocols 775–777).
 //!
-//! The world is a flat one: every chunk column is the same stack of layers, so the
-//! whole packet after its coordinates is built once per protocol, compressed once
-//! and shared by every player (see [`Prebuilt`]). Nothing is stored per chunk.
-//!
 //! Layout, checked against the 26.x clients (`ClientboundLevelChunkPacketData`,
 //! `LevelChunkSection`, `PalettedContainer`, `ClientboundLightUpdatePacketData`):
 //!
@@ -20,116 +16,44 @@
 //! BitSet: 26.3 sends `BitSet.toByteArray()` (VarInt length, little-endian bytes);
 //!         26.1 and 26.2 send `toLongArray()` (VarInt count, big-endian longs).
 //! ```
+//!
+//! Sections are stored in memory with the bit layout the protocol uses, so encoding
+//! one is a copy of its longs and a translation of its palette.
 
 use super::compression::Prebuilt;
-
-/// Overworld (`minecraft:overworld` dimension type) build limits.
-pub const MIN_Y: i32 = -64;
-pub const HEIGHT: i32 = 384;
-pub const SECTIONS: usize = (HEIGHT / 16) as usize;
+use super::conn;
+use super::varint;
+use super::versions::Version;
+use crate::world::{Biome, Chunk, ChunkPos, HEIGHT, Light, SECTIONS, Section, longs};
+use bytes::Bytes;
 
 /// Heightmap types the client uses: WORLD_SURFACE, MOTION_BLOCKING,
 /// MOTION_BLOCKING_NO_LEAVES (`Heightmap$Types` ids, usage CLIENT).
 const CLIENT_HEIGHTMAPS: [i32; 3] = [1, 4, 5];
 
-/// A flat chunk column: `layers[i]` is the block state at `MIN_Y + i`, air above.
-pub struct FlatChunk {
+/// A chunk that is the same at every position: the packet after the coordinates is
+/// built and compressed once per protocol and shared by every player (see
+/// [`Prebuilt`]).
+pub struct SharedChunk {
     /// Packet id as a VarInt, so building a head never allocates.
     id: Vec<u8>,
     body: Prebuilt,
-    /// Y of the first air block above the layers: where players stand.
-    pub surface_y: i32,
 }
 
-impl FlatChunk {
-    /// `layers` must be shorter than [`HEIGHT`]; `biome` is a biome registry index.
-    pub fn new(
-        packet_id: i32,
-        layers: &[i32],
-        air: i32,
-        biome: i32,
-        bitset_as_bytes: bool,
-    ) -> Self {
-        assert!(
-            layers.len() < HEIGHT as usize,
-            "flat world taller than the world"
-        );
-        let mut tail = Vec::with_capacity(64 * 1024);
-
-        // Heightmaps: one above the highest non-air layer, the same for every column.
-        let top = layers.iter().rposition(|&s| s != air).map_or(0, |i| i + 1) as u64;
-        let bits = 64 - (HEIGHT as u64).leading_zeros(); // values 0..=HEIGHT: 9 bits
-        let per_long = 64 / bits as usize;
-        let longs = 256usize.div_ceil(per_long);
-        let mut packed = vec![0u64; longs];
-        for i in 0..256 {
-            packed[i / per_long] |= top << ((i % per_long) * bits as usize);
-        }
-        varint_into(CLIENT_HEIGHTMAPS.len() as i32, &mut tail);
-        for kind in CLIENT_HEIGHTMAPS {
-            varint_into(kind, &mut tail);
-            varint_into(longs as i32, &mut tail);
-            for l in &packed {
-                tail.extend_from_slice(&l.to_be_bytes());
-            }
-        }
-
-        // Sections, bottom to top.
-        let mut data = Vec::new();
-        for section in 0..SECTIONS {
-            let at = |y: usize| layers.get(section * 16 + y).copied().unwrap_or(air);
-            let column: [i32; 16] = std::array::from_fn(at);
-            write_section(&column, air, biome, &mut data);
-        }
-        varint_into(data.len() as i32, &mut tail);
-        tail.extend_from_slice(&data);
-        varint_into(0, &mut tail); // block entities
-
-        // Light: sky light 15 in the air above the layers, 0 inside them; no block
-        // light. Light sections run from one below the world to one above it.
-        let light_sections = SECTIONS + 2;
-        let mut sky_mask = 0u64;
-        let mut empty_sky = 0u64;
-        let mut arrays: Vec<[u8; 2048]> = Vec::new();
-        for ls in 0..light_sections {
-            let base = (ls as i64 - 1) * 16; // index of the section's first y in `layers`
-            let lit = |y: i64| base + y >= top as i64;
-            if !lit(15) {
-                empty_sky |= 1 << ls;
-                continue;
-            }
-            sky_mask |= 1 << ls;
-            let mut nibbles = [0u8; 2048];
-            for y in 0..16 {
-                if lit(y) {
-                    // 256 blocks per y level, two per byte.
-                    nibbles[(y as usize) * 128..(y as usize + 1) * 128].fill(0xff);
-                }
-            }
-            arrays.push(nibbles);
-        }
-        let all = (1u64 << light_sections) - 1;
-        for mask in [sky_mask, 0, empty_sky, all] {
-            bitset_into(mask, bitset_as_bytes, &mut tail);
-        }
-        varint_into(arrays.len() as i32, &mut tail);
-        for a in &arrays {
-            varint_into(2048, &mut tail);
-            tail.extend_from_slice(a);
-        }
-        varint_into(0, &mut tail); // block light arrays
-
+impl SharedChunk {
+    pub fn new(chunk: &Chunk, v: &Version) -> Self {
         let mut id = Vec::with_capacity(5);
-        varint_into(packet_id, &mut id);
+        varint_into(v.data.ids.chunk, &mut id);
+        let mut tail = Vec::with_capacity(64 * 1024);
+        write_tail(chunk, v, &mut tail);
         Self {
             id,
             body: Prebuilt::new(tail),
-            surface_y: MIN_Y + top as i32,
         }
     }
 
     /// The bytes before the shared tail: packet id, chunk x, chunk z.
-    pub fn head(&self, x: i32, z: i32) -> ([u8; 13], usize) {
+    pub fn head(&self, (x, z): ChunkPos) -> ([u8; 13], usize) {
         let mut head = [0u8; 13];
         let n = self.id.len();
         head[..n].copy_from_slice(&self.id);
@@ -143,8 +67,75 @@ impl FlatChunk {
     }
 }
 
+/// The whole packet for one chunk, framed and compressed.
+pub fn framed(chunk: &Chunk, v: &Version, (x, z): ChunkPos, compression: Option<usize>) -> Bytes {
+    let mut body = Vec::with_capacity(96 * 1024);
+    varint_into(v.data.ids.chunk, &mut body);
+    body.extend_from_slice(&x.to_be_bytes());
+    body.extend_from_slice(&z.to_be_bytes());
+    write_tail(chunk, v, &mut body);
+    let mut out = Vec::new();
+    conn::frame(&body, compression, &mut out);
+    out.into()
+}
+
+/// Everything after the coordinates.
+fn write_tail(chunk: &Chunk, v: &Version, out: &mut Vec<u8>) {
+    let light = Light::of(chunk);
+
+    varint_into(CLIENT_HEIGHTMAPS.len() as i32, out);
+    let bits = 32 - (HEIGHT as u32).leading_zeros(); // values 0..=HEIGHT: 9 bits
+    let per_long = 64 / bits as usize;
+    for (kind, heights) in CLIENT_HEIGHTMAPS.iter().zip(&light.heights) {
+        varint_into(*kind, out);
+        varint_into(heights.len().div_ceil(per_long) as i32, out);
+        for group in heights.chunks(per_long) {
+            let long = group.iter().rev().fold(0u64, |l, &h| l << bits | h as u64);
+            out.extend_from_slice(&long.to_be_bytes());
+        }
+    }
+
+    let mut data = Vec::with_capacity(48 * 1024);
+    let mut biomes = Vec::new();
+    write_biomes(&chunk.biomes, v, &mut biomes);
+    for s in &chunk.sections {
+        write_section(s, v, &mut data);
+        data.extend_from_slice(&biomes);
+    }
+    varint_into(data.len() as i32, out);
+    out.extend_from_slice(&data);
+    varint_into(0, out); // block entities
+
+    // Light sections run from one below the world to one above it. Above the ones that
+    // were worked out the sky is clear.
+    let all = (1u64 << (SECTIONS + 2)) - 1;
+    let mask = |lit: &dyn Fn(usize) -> bool| {
+        (0..SECTIONS + 2)
+            .filter(|&s| s > 0 && lit(s - 1))
+            .fold(0u64, |m, s| m | 1 << s)
+    };
+    let sky_at = |s: usize| light.sky.get(s).unwrap_or(&[0xff; 2048]);
+    let dark = |a: &[u8; 2048]| a.iter().all(|&b| b == 0);
+    let sky = mask(&|s| !dark(sky_at(s)));
+    let block = mask(&|s| light.block.get(s).is_some_and(|a| !dark(a)));
+    for m in [sky, block, all & !sky, all & !block] {
+        bitset_into(m, v.layout.bitset_as_bytes, out);
+    }
+    for (m, block_light) in [(sky, false), (block, true)] {
+        varint_into(m.count_ones() as i32, out);
+        for s in (0..=SECTIONS).filter(|s| m >> (s + 1) & 1 != 0) {
+            varint_into(2048, out);
+            out.extend_from_slice(if block_light {
+                &light.block[s]
+            } else {
+                sky_at(s)
+            });
+        }
+    }
+}
+
 fn varint_into(v: i32, out: &mut Vec<u8>) {
-    super::varint::encode(v, out);
+    varint::encode(v, out);
 }
 
 /// A BitSet as the protocol sends it (see the module docs for the two forms).
@@ -162,193 +153,301 @@ fn bitset_into(mask: u64, as_bytes: bool, out: &mut Vec<u8>) {
     }
 }
 
-/// One 16×16×16 section whose block at height `y` is `column[y]` everywhere.
-fn write_section(column: &[i32; 16], air: i32, biome: i32, out: &mut Vec<u8>) {
-    let solid = column.iter().filter(|&&s| s != air).count() as i16 * 256;
-    out.extend_from_slice(&solid.to_be_bytes());
-    out.extend_from_slice(&0i16.to_be_bytes()); // fluid count
+/// Bits that hold every number below `n`.
+fn bits_for(n: usize) -> usize {
+    (usize::BITS - n.saturating_sub(1).leading_zeros()) as usize
+}
 
-    let mut palette: Vec<i32> = Vec::new();
-    for &s in column {
-        if !palette.contains(&s) {
-            palette.push(s);
+/// Packs `values` into longs that no value spans.
+fn pack_into(values: impl Iterator<Item = u64>, bits: usize, out: &mut Vec<u8>) {
+    let (mut long, mut used) = (0u64, 0);
+    for v in values {
+        if used + bits > 64 {
+            out.extend_from_slice(&long.to_be_bytes());
+            (long, used) = (0, 0);
+        }
+        long |= v << used;
+        used += bits;
+    }
+    if used > 0 {
+        out.extend_from_slice(&long.to_be_bytes());
+    }
+}
+
+fn write_section(s: &Section, v: &Version, out: &mut Vec<u8>) {
+    let counts = |blocks: u16, fluids: u16, out: &mut Vec<u8>| {
+        out.extend_from_slice(&blocks.to_be_bytes());
+        out.extend_from_slice(&fluids.to_be_bytes());
+    };
+    let Some(view) = s.view() else {
+        let state = s.get(0);
+        let full = |on: bool| if on { 4096 } else { 0 };
+        counts(full(!state.is_air()), full(state.has_fluid()), out);
+        out.push(0);
+        varint_into(v.data.state(state.0), out);
+        return;
+    };
+    counts(view.blocks, view.fluids, out);
+    if view.palette.is_empty() {
+        // More kinds of blocks than a palette is good for: the client's own numbering,
+        // whose width depends on how many states its version has.
+        let bits = bits_for(v.data.state_count as usize);
+        out.push(bits as u8);
+        let mut states = Vec::with_capacity(4096);
+        s.for_each(|_, b| states.push(v.data.state(b.0) as u64));
+        pack_into(states.into_iter(), bits, out);
+        return;
+    }
+    out.push(view.bits);
+    varint_into(view.palette.len() as i32, out);
+    for state in view.palette {
+        varint_into(v.data.state(state.0), out);
+    }
+    debug_assert_eq!(view.data.len(), longs(view.bits as usize));
+    for long in view.data {
+        out.extend_from_slice(&long.to_be_bytes());
+    }
+}
+
+/// The biomes container: 4×4×4 cells, here the same at each height.
+fn write_biomes(biomes: &[Biome; 16], v: &Version, out: &mut Vec<u8>) {
+    let registry = v.data.registry("minecraft:worldgen/biome");
+    let id = |b: Biome| {
+        registry
+            .and_then(|r| r.index_of(Biome::ALL[b as usize].1))
+            .unwrap_or(0)
+    };
+    let mut palette: Vec<Biome> = Vec::new();
+    for b in biomes {
+        if !palette.contains(b) {
+            palette.push(*b);
         }
     }
     if palette.len() == 1 {
         out.push(0);
-        varint_into(palette[0], out);
-    } else {
-        // Indirect palette: at least 4 bits for blocks, entries never span longs.
-        let bits = (usize::BITS - (palette.len() - 1).leading_zeros()).max(4) as usize;
-        assert!(bits <= 8, "too many block kinds for an indirect palette");
+        varint_into(id(palette[0]), out);
+        return;
+    }
+    let bits = bits_for(palette.len());
+    let cells = biomes.iter().cycle().take(64);
+    if bits <= 3 {
         out.push(bits as u8);
         varint_into(palette.len() as i32, out);
-        for &s in &palette {
-            varint_into(s, out);
+        for b in &palette {
+            varint_into(id(*b), out);
         }
-        let per_long = 64 / bits;
-        let mut longs = vec![0u64; 4096usize.div_ceil(per_long)];
-        for (y, state) in column.iter().enumerate() {
-            let idx = palette.iter().position(|s| s == state).unwrap() as u64;
-            for i in y * 256..(y + 1) * 256 {
-                longs[i / per_long] |= idx << ((i % per_long) * bits);
-            }
-        }
-        for l in &longs {
-            out.extend_from_slice(&l.to_be_bytes());
-        }
+        let index = |b: &Biome| palette.iter().position(|p| p == b).unwrap_or(0) as u64;
+        pack_into(cells.map(index), bits, out);
+    } else {
+        let bits = bits_for(registry.map_or(0, |r| r.entries.len()));
+        out.push(bits as u8);
+        pack_into(cells.map(|b| id(*b) as u64), bits, out);
     }
-    // Biomes: 4×4×4 per section, one value.
-    out.push(0);
-    varint_into(biome, out);
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use crate::data::{BlockState, block};
     use crate::net::buf::Reader;
+    use crate::net::versions;
+    use crate::world::generate::{Flat, Noise, WorldGenerator};
+    use crate::world::{MIN_Y, SEA_LEVEL};
 
-    const AIR: i32 = 0;
-    const BEDROCK: i32 = 88;
-    const DIRT: i32 = 10;
-    const GRASS: i32 = 9;
-
-    fn flat_with(bitset_as_bytes: bool) -> FlatChunk {
-        FlatChunk::new(
-            0x2E,
-            &[BEDROCK, DIRT, DIRT, GRASS],
-            AIR,
-            40,
-            bitset_as_bytes,
-        )
+    fn v(protocol: i32) -> &'static Version {
+        versions::get(protocol).unwrap()
     }
 
-    fn flat() -> FlatChunk {
-        flat_with(false)
+    fn flat(protocol: i32) -> SharedChunk {
+        SharedChunk::new(&Flat.generate(0, 0), v(protocol))
     }
 
-    /// Skips heightmaps, sections and block entities; returns the light part.
-    fn light_part(c: &FlatChunk) -> Reader<'_> {
-        let mut r = Reader::new(c.body().tail());
-        for _ in 0..r.varint().unwrap() {
-            r.varint().unwrap();
-            let n = r.varint().unwrap() as usize;
-            r.bytes(n * 8).unwrap();
-        }
-        let n = r.varint().unwrap() as usize;
-        r.bytes(n).unwrap();
-        assert_eq!(r.varint().unwrap(), 0);
-        r
-    }
-
-    #[test]
-    fn bitsets_as_bytes_for_26_3() {
-        let longs = flat_with(false);
-        let bytes = flat_with(true);
-        let mut r = light_part(&bytes);
-        // 26 light sections: sky = bits 1..=25, empty sky = bit 0, all = bits 0..=25.
-        assert_eq!(r.bytes(5).unwrap(), &[4, 0xfe, 0xff, 0xff, 0x03]);
-        assert_eq!(r.bytes(1).unwrap(), &[0]);
-        assert_eq!(r.bytes(2).unwrap(), &[1, 0x01]);
-        assert_eq!(r.bytes(5).unwrap(), &[4, 0xff, 0xff, 0xff, 0x03]);
-        // Everything after the masks is the same in both forms.
-        let mut l = light_part(&longs);
-        l.bytes(9 + 1 + 9 + 9).unwrap();
-        assert_eq!(r.rest(), l.rest());
-    }
-
-    fn container(r: &mut Reader<'_>, entries: usize) -> (Vec<i32>, Vec<u64>) {
+    /// One value per entry, in the client's IDs.
+    fn container(r: &mut Reader<'_>, entries: usize, max_palette: usize) -> Vec<i32> {
         let bits = r.u8().unwrap() as usize;
         if bits == 0 {
-            return (vec![r.varint().unwrap()], Vec::new());
+            return vec![r.varint().unwrap(); entries];
         }
-        let n = r.varint().unwrap() as usize;
-        let palette = (0..n).map(|_| r.varint().unwrap()).collect();
-        let longs = entries.div_ceil(64 / bits);
-        let data = (0..longs).map(|_| r.i64().unwrap() as u64).collect();
-        (palette, data)
+        let palette: Option<Vec<i32>> = (bits <= max_palette).then(|| {
+            let n = r.varint().unwrap() as usize;
+            (0..n).map(|_| r.varint().unwrap()).collect()
+        });
+        let per = 64 / bits;
+        let longs: Vec<u64> = (0..entries.div_ceil(per))
+            .map(|_| r.i64().unwrap() as u64)
+            .collect();
+        (0..entries)
+            .map(|i| {
+                let raw = longs[i / per] >> (i % per * bits) & ((1 << bits) - 1);
+                palette.as_ref().map_or(raw as i32, |p| p[raw as usize])
+            })
+            .collect()
     }
 
-    #[test]
-    fn head_has_id_and_coordinates() {
-        let c = flat();
-        let (head, n) = c.head(-1, 7);
-        assert_eq!(&head[..n], &[0x2E, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 7]);
-        assert_eq!(c.surface_y, -60);
+    pub struct Decoded {
+        pub heights: Vec<Vec<u64>>,
+        /// (blocks, fluids, states, biomes) per section.
+        pub sections: Vec<(i16, i16, Vec<i32>, Vec<i32>)>,
+        pub sky: Vec<Option<Vec<u8>>>,
+        pub block: Vec<Option<Vec<u8>>>,
     }
 
-    #[test]
-    fn decodes_field_by_field() {
-        let c = flat();
-        let mut r = Reader::new(c.body().tail());
-
-        // Heightmaps: 3 kinds, 37 longs of 9-bit values, all 4 (top of the layers).
+    /// Reads everything after the coordinates the way a client does.
+    pub fn decode_tail(tail: &[u8], v: &Version) -> Decoded {
+        let mut r = Reader::new(tail);
+        let mut heights = Vec::new();
         assert_eq!(r.varint().unwrap(), 3);
         for kind in CLIENT_HEIGHTMAPS {
             assert_eq!(r.varint().unwrap(), kind);
             assert_eq!(r.varint().unwrap(), 37);
-            let first = r.i64().unwrap() as u64;
-            assert_eq!(first & 0x1ff, 4);
-            assert_eq!((first >> 54) & 0x1ff, 4);
-            for _ in 1..37 {
-                r.i64().unwrap();
+            let longs: Vec<u64> = (0..37).map(|_| r.i64().unwrap() as u64).collect();
+            heights.push(
+                (0..256)
+                    .map(|i| longs[i / 7] >> (i % 7 * 9) & 0x1ff)
+                    .collect(),
+            );
+        }
+        let len = r.varint().unwrap() as usize;
+        let mut d = Reader::new(r.bytes(len).unwrap());
+        let sections = (0..SECTIONS)
+            .map(|_| {
+                let counts = (d.i16().unwrap(), d.i16().unwrap());
+                let states = container(&mut d, 4096, 8);
+                (counts.0, counts.1, states, container(&mut d, 64, 3))
+            })
+            .collect();
+        assert_eq!(d.remaining(), 0);
+        assert_eq!(r.varint().unwrap(), 0, "block entities");
+        let mut mask = || {
+            let n = r.varint().unwrap() as usize;
+            if v.layout.bitset_as_bytes {
+                let b = r.bytes(n).unwrap();
+                assert_ne!(b.last(), Some(&0), "no trailing zero bytes");
+                b.iter().rev().fold(0u64, |m, b| m << 8 | *b as u64)
+            } else {
+                assert!(n <= 1);
+                (0..n).fold(0, |_, _| r.i64().unwrap() as u64)
+            }
+        };
+        let (sky, block, no_sky, no_block) = (mask(), mask(), mask(), mask());
+        assert_eq!(sky ^ no_sky, (1 << 26) - 1, "each section is in one mask");
+        assert_eq!(block ^ no_block, (1 << 26) - 1);
+        let mut arrays = |m: u64| {
+            assert_eq!(r.varint().unwrap() as u32, m.count_ones());
+            (0..26)
+                .map(|s| {
+                    (m >> s & 1 != 0).then(|| {
+                        assert_eq!(r.varint().unwrap(), 2048);
+                        r.bytes(2048).unwrap().to_vec()
+                    })
+                })
+                .collect()
+        };
+        let (sky, block) = (arrays(sky), arrays(block));
+        assert_eq!(r.remaining(), 0);
+        Decoded {
+            heights,
+            sections,
+            sky,
+            block,
+        }
+    }
+
+    #[test]
+    fn head_has_id_and_coordinates() {
+        let c = flat(777);
+        let (head, n) = c.head((-1, 7));
+        assert_eq!(&head[..n], &[0x2E, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 7]);
+    }
+
+    #[test]
+    fn flat_chunk_in_every_version() {
+        for p in [775, 776, 777] {
+            let v = v(p);
+            let c = decode_tail(flat(p).body().tail(), v);
+            assert!(c.heights.iter().flatten().all(|h| *h == 4));
+            let (blocks, fluids, states, biomes) = &c.sections[0];
+            assert_eq!((*blocks, *fluids), (1024, 0));
+            let layers = [
+                block::BEDROCK,
+                block::DIRT,
+                block::DIRT,
+                block::GRASS_BLOCK,
+                block::AIR,
+            ];
+            for (layer, b) in states.chunks(256).zip(layers) {
+                let id = v.data.state(b.state().0);
+                assert!(layer.iter().all(|s| *s == id), "protocol {p} {b:?}");
+            }
+            let plains = v.data.registry("minecraft:worldgen/biome").unwrap();
+            let plains = plains.index_of("minecraft:plains").unwrap();
+            assert!(biomes.iter().all(|b| *b == plains));
+            assert!(c.sections[1..].iter().all(|s| s.0 == 0 && s.2[0] == 0));
+
+            // Light: dark below the world and in the ground, full above.
+            assert!(c.sky[0].is_none() && c.block.iter().all(Option::is_none));
+            let first = c.sky[1].as_ref().unwrap();
+            assert!(first[..512].iter().all(|&b| b == 0));
+            assert!(first[512..].iter().all(|&b| b == 0xff));
+            for s in &c.sky[2..] {
+                assert!(s.as_ref().unwrap().iter().all(|&b| b == 0xff));
             }
         }
+    }
 
-        let len = r.varint().unwrap() as usize;
-        let data = r.bytes(len).unwrap();
-        let mut s = Reader::new(data);
-        // Bottom section: 4 solid layers out of 16.
-        assert_eq!(s.i16().unwrap(), 1024);
-        assert_eq!(s.i16().unwrap(), 0);
-        let (palette, longs) = container(&mut s, 4096);
-        assert_eq!(palette, vec![BEDROCK, DIRT, GRASS, AIR]);
-        assert_eq!(longs.len(), 256); // 4 bits, 16 per long
-        assert_eq!(longs[0], 0); // y=0: index 0 (bedrock) everywhere
-        assert_eq!(longs[16], 0x1111_1111_1111_1111); // y=1: dirt
-        assert_eq!(longs[48], 0x2222_2222_2222_2222); // y=3: grass
-        assert_eq!(longs[64], 0x3333_3333_3333_3333); // y=4: air
-        assert_eq!(container(&mut s, 64).0, vec![40]);
-        // The 23 sections above: empty, single-value air.
-        for _ in 1..SECTIONS {
-            assert_eq!(s.i16().unwrap(), 0);
-            assert_eq!(s.i16().unwrap(), 0);
-            assert_eq!(container(&mut s, 4096).0, vec![AIR]);
-            assert_eq!(container(&mut s, 64).0, vec![40]);
+    #[test]
+    fn natural_chunks_decode_to_their_blocks() {
+        let g = Noise::new(7);
+        for p in [775, 776, 777] {
+            let v = v(p);
+            for at in [(0, 0), (-40, 12)] {
+                let chunk = g.generate(at.0, at.1);
+                let mut tail = Vec::new();
+                write_tail(&chunk, v, &mut tail);
+                let c = decode_tail(&tail, v);
+                for (s, (blocks, fluids, states, _)) in chunk.sections.iter().zip(&c.sections) {
+                    let (mut solid, mut wet) = (0, 0);
+                    s.for_each(|i, b| {
+                        assert_eq!(states[i], v.data.state(b.0));
+                        solid += !b.is_air() as i16;
+                        wet += b.has_fluid() as i16;
+                    });
+                    assert_eq!((*blocks, *fluids), (solid, wet));
+                }
+                for (i, h) in c.heights[1].iter().enumerate() {
+                    let y = chunk.surface(i % 16, i / 16);
+                    assert_eq!(*h as i32, (y - MIN_Y).max(0));
+                    assert!(c.heights[0][i] >= *h);
+                }
+                assert!(c.sky[20].is_some(), "sky above y = {SEA_LEVEL}");
+            }
         }
-        assert_eq!(s.remaining(), 0);
-        assert_eq!(r.varint().unwrap(), 0); // block entities
+    }
 
-        // Light: section below the world is dark, the rest of the 26 lit.
-        let mask = |r: &mut Reader<'_>| match r.varint().unwrap() {
-            0 => 0,
-            1 => r.i64().unwrap() as u64,
-            n => panic!("{n} longs"),
-        };
-        let all = (1u64 << 26) - 1;
-        assert_eq!(mask(&mut r), all & !1);
-        assert_eq!(mask(&mut r), 0);
-        assert_eq!(mask(&mut r), 1);
-        assert_eq!(mask(&mut r), all);
-        assert_eq!(r.varint().unwrap(), 25);
-        let first = {
-            assert_eq!(r.varint().unwrap(), 2048);
-            r.bytes(2048).unwrap()
-        };
-        // Bottom section: y 0..4 are blocks (0), above lit (15).
-        assert!(first[..512].iter().all(|&b| b == 0));
-        assert!(first[512..].iter().all(|&b| b == 0xff));
-        for _ in 1..25 {
-            assert_eq!(r.varint().unwrap(), 2048);
-            assert!(r.bytes(2048).unwrap().iter().all(|&b| b == 0xff));
+    #[test]
+    fn many_kinds_of_blocks_and_biomes() {
+        // Over 256 states in one section, and more biomes than a palette allows.
+        let states: Vec<_> = (0..4096u16).map(|i| BlockState(i * 8 % 35_000)).collect();
+        let chunk = Chunk::from_states(&states, std::array::from_fn(|i| Biome::ALL[i].0));
+        for (p, bits) in [(775, 15), (776, 15), (777, 16)] {
+            let v = v(p);
+            assert_eq!(bits_for(v.data.state_count as usize), bits);
+            let mut tail = Vec::new();
+            write_tail(&chunk, v, &mut tail);
+            let c = decode_tail(&tail, v);
+            for (i, s) in states.iter().enumerate() {
+                assert_eq!(c.sections[0].2[i], v.data.state(s.0));
+            }
+            let registry = v.data.registry("minecraft:worldgen/biome").unwrap();
+            for (i, b) in c.sections[0].3.iter().enumerate() {
+                assert_eq!(registry.entries[*b as usize], Biome::ALL[i % 16].1);
+            }
         }
-        assert_eq!(r.varint().unwrap(), 0);
-        assert_eq!(r.remaining(), 0);
     }
 
     #[test]
     fn compresses_to_a_small_shared_tail() {
-        let c = flat();
+        let c = flat(777);
         assert!(c.body().tail().len() > 50_000);
         assert!(c.body().zlib_len(9) < 2_000, "{}", c.body().zlib_len(9));
     }

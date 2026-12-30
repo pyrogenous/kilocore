@@ -15,6 +15,7 @@ use crate::net::{play as play_pkt, versions};
 use crate::play::{self, PlaySettings};
 use crate::players::{self, Players};
 use crate::text;
+use crate::world::World;
 use serde::Deserialize;
 use std::io;
 use std::net::SocketAddr;
@@ -48,7 +49,7 @@ pub struct LoginSettings {
 }
 
 impl LoginSettings {
-    pub fn new(cfg: &config::Login, play: PlaySettings) -> Self {
+    pub fn new(cfg: &config::Login, world: &config::World, play: PlaySettings) -> Self {
         let mut final_reason = Vec::new();
         nbt::write_text(
             &text::to_component(&cfg.disconnect_message),
@@ -67,6 +68,8 @@ impl LoginSettings {
                 play.max_players,
                 compression,
                 play.view_distance,
+                Arc::new(World::from_config(world, compression)),
+                &world.operators,
             )),
             play,
         }

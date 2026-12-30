@@ -21,7 +21,7 @@ A Minecraft: Java Edition server written from scratch in Rust, built to use as l
 [Demo](https://github.com/user-attachments/assets/0a641750-d450-4724-9191-11c6fecc20be)
 
 > [!IMPORTANT]
-> Kilocore is at the fourth milestone (**M4**). Players on Minecraft 26.1 to 26.3 can log in, see each other, chat and walk around a flat world together. Nobody can build yet, and nothing is saved: saving is M5.
+> Kilocore is at the fifth milestone (**M5**). Players on Minecraft 26.1 to 26.3 can explore a generated world together, build, collect items and survive hunger and falls. There is no crafting, no containers, no mobs and no combat yet, and nothing is saved: saving is M6.
 
 ## Quick start
 
@@ -110,6 +110,9 @@ timeout_ms = 30000            # login and configuration must finish within this
 disconnect_message = "&eThis server needs Minecraft 26.1 or newer to join the world."  # for 1.20.5 to 1.21.11
 
 [world]
+generator = "noise"           # natural terrain, or "flat"
+seed = 0                      # a new file gets a random one
+operators = []                # names of players who may use /gamemode
 view_distance = 6             # chunks sent around the player in each direction (2 to 32)
 game_mode = "creative"        # survival, creative, adventure or spectator
 keep_alive_interval_ms = 10000
@@ -142,11 +145,17 @@ For full control, `motd_json` takes a raw JSON text component and replaces `motd
 
 ### Login
 
-Clients from 1.20.5 (protocol 766) onward can log in; older ones get an "Outdated client" message. In online mode the server generates its RSA key on the first login (a few milliseconds), encrypts the connection with AES/CFB8 and checks the player with Mojang's session server, so only genuine accounts get in. Offline mode skips all of that and derives each player's UUID from their name, like vanilla. After the configuration phase, 26.1 to 26.3 clients (protocols 775 to 777) join a flat world; 1.20.5 to 1.21.11 clients are disconnected with `disconnect_message`. The world is one shared, precompressed chunk, so its memory use does not grow with the view distance.
+Clients from 1.20.5 (protocol 766) onward can log in; older ones get an "Outdated client" message. In online mode the server generates its RSA key on the first login (a few milliseconds), encrypts the connection with AES/CFB8 and checks the player with Mojang's session server, so only genuine accounts get in. Offline mode skips all of that and derives each player's UUID from their name, like vanilla. After the configuration phase, 26.1 to 26.3 clients (protocols 775 to 777) join the world; 1.20.5 to 1.21.11 clients are disconnected with `disconnect_message`.
+
+### World and survival
+
+`generator = "noise"` makes terrain from the seed: 19 biomes, caves, ores, trees and seas, by a small generator of our own (not vanilla's shapes, no structures). `"flat"` is bedrock, two dirt and grass. Blocks nobody changed are not kept: only their compressed packets are, up to 16 MiB, and a changed chunk owns copies of the 16×16×16 sections that differ.
+
+Blocks break with vanilla's timing, tools and drops, and take vanilla's shape when placed; reach, space, game mode and digging time are checked. Players have an inventory, health and hunger, and die of falls, drowning, lava, cactus, starvation and the void. Everything is kept in memory only, and an item keeps its count and damage but no other component. Operators (by name, so only trust them with `online_mode = true`) change modes with `/gamemode <mode> [player]`.
 
 ### Players and chat
 
-Players on any mix of 26.1 to 26.3 see each other move, and the server list and the tab list show who is really online. When `max_players` are in, the next one is turned away. Chat is limited to 256 characters and, after a burst of 10, one message a second. The commands are `/help`, `/list` and `/ping`.
+Players on any mix of 26.1 to 26.3 see each other move, and the server list and the tab list show who is really online. When `max_players` are in, the next one is turned away. Chat is limited to 256 characters and, after a burst of 10, one message a second. The commands are `/help`, `/list`, `/ping` and, for operators, `/gamemode`.
 
 Movement goes out 10 times a second, and each message is encoded once per game version and shared by everyone who receives it. Every player has a queue of at most 512 KiB: a client that stops reading is disconnected instead of filling the server's memory.
 
@@ -169,21 +178,21 @@ Measured with the included benchmark suite on Windows 11 (Intel hybrid CPU, serv
 
 | Metric | Result |
 |---|---|
-| Startup to first status response | ~29 ms (median) |
-| Memory (RSS) when idle | ~6.1 MiB |
-| New connections, handshake + status + ping | ~4,500/s at 74% of one core |
+| Startup to first status response | ~30 ms (median) |
+| Memory (RSS) when idle | ~6.3 MiB |
+| New connections, handshake + status + ping | ~4,200/s at 75% of one core |
 
-With simulated players who all stand within sight of each other, move all the time and chat every 10 seconds (offline mode, no compression or encryption):
+With simulated players who all stand within sight of each other, move all the time and chat every 10 seconds (generated world, offline mode, no encryption):
 
 | Players | CPU, one core | Peak memory (RSS) | Sent to players | Chat delay, median / p99 |
 |---|---|---|---|---|
-| 50 | 1.7% | 8.3 MiB | 37,000 packets/s | 0.7 / 2.7 ms |
-| 100 | 5.8% | 9.6 MiB | 149,000 packets/s | 1.5 / 6.5 ms |
-| 200 | 13% | 14.0 MiB | 601,000 packets/s | 3.7 / 9.3 ms |
-| 500 | 46% | 34.5 MiB | 3.8 million packets/s | 15 / 32 ms |
-| 1,000 | 95% | 102 MiB | 14.5 million packets/s | 60 / 115 ms |
+| 50 | 2.5% | 11.9 MiB | 39,000 packets/s | 0.8 / 2.3 ms |
+| 100 | 6.0% | 13.4 MiB | 158,000 packets/s | 1.3 / 4.1 ms |
+| 200 | 15% | 18.9 MiB | 633,000 packets/s | 3.7 / 10 ms |
+| 500 | 55% | 36.5 MiB | 3.9 million packets/s | 16 / 34 ms |
+| 1,000 | 88% | 67.7 MiB | 12.5 million packets/s | 87 / 166 ms |
 
-A crowd costs the square of its size, because everyone sees everyone: 1,000 players in one spot is where a single core ends.
+A crowd costs the square of its size, because everyone sees everyone: 1,000 players in one spot are too many for a single core, and movement drops from 10 to about 7 updates a second.
 
 Run the benchmarks yourself:
 
@@ -207,11 +216,13 @@ On hybrid CPUs the server is pinned to one performance core and the load generat
 | M2 | Login | Login start, online-mode authentication, encryption (AES/CFB8), compression, configuration phase | ✅ Done |
 | M3 | World | Registry data, finish configuration, join game, chunk generation and sending, player movement, keep-alive | ✅ Done |
 | M4 | Many players | Player list, entity tracking, chat, broadcasts, scaling to many concurrent players at low CPU | ✅ Done |
-| M5 | Persistence | Saving and loading worlds and player data | ⏳ Next |
+| M5 | Playable core | Block and item registries, terrain generator, mutable chunks, breaking and placing, inventory, items, health and hunger, `/gamemode` | ✅ Done |
+| M6 | Persistence | Saving and loading worlds and player data | ⏳ Next |
+| Later | Vanilla systems | Crafting and containers, fluids and gravity, day and night, combat, mobs, redstone | Planned |
 
 ## Goals
 
-- **Low memory:** an idle server in ~5–6 MiB of RAM, with no garbage collector.
+- **Low memory:** an idle server in ~6 MiB of RAM, with no garbage collector.
 - **Low CPU:** idle CPU near 0%, thousands of requests per second on a single core.
 - **Fast startup:** accepting connections in under ~25 ms from a cold start.
 - **Single binary:** one self-contained executable of a few MiB, no runtime to install.
