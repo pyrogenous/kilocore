@@ -19,6 +19,12 @@ ureq = { version = "3.6.1", default-features = false, features = ["rustls-no-pro
 # ring instead of aws-lc-rs: no CMake/NASM, builds for musl, smaller binary.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "0.11.3"
+rsa = { version = "0.10.0", features = ["pkcs1v15"] }
+aes = "0.9.4"
+sha1 = "0.11.0"
+md-5 = "0.11.0"
+miniz_oxide = "0.9.1"
+getrandom = { version = "0.4", features = ["sys_rng"] }
 
 [profile.release]
 opt-level = 3
@@ -26,3 +32,11 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# RSA key generation is very slow unoptimized; keep tests and debug builds usable.
+[profile.dev.package.rsa]
+opt-level = 3
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+[profile.dev.package.crypto-primes]
+opt-level = 3

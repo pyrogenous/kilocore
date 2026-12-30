@@ -7,9 +7,17 @@ use std::fmt;
 pub enum DecodeError {
     UnexpectedEof,
     BadVarInt(varint::VarIntError),
-    StringTooLong { max_chars: usize, got: usize },
+    StringTooLong {
+        max_chars: usize,
+        got: usize,
+    },
     InvalidUtf8,
     Negative(&'static str),
+    TooLong {
+        what: &'static str,
+        max: usize,
+        got: usize,
+    },
 }
 
 impl fmt::Display for DecodeError {
@@ -22,6 +30,7 @@ impl fmt::Display for DecodeError {
             }
             DecodeError::InvalidUtf8 => f.write_str("invalid UTF-8 in string"),
             DecodeError::Negative(what) => write!(f, "negative {what}"),
+            DecodeError::TooLong { what, max, got } => write!(f, "{what} too long: {got} > {max}"),
         }
     }
 }
@@ -38,9 +47,13 @@ impl<'a> Reader<'a> {
         Self { buf }
     }
 
-    #[cfg(test)]
     pub fn remaining(&self) -> usize {
         self.buf.len()
+    }
+
+    /// Everything not read yet.
+    pub fn rest(&mut self) -> &'a [u8] {
+        std::mem::take(&mut self.buf)
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
@@ -61,6 +74,35 @@ impl<'a> Reader<'a> {
     pub fn u16(&mut self) -> Result<u16, DecodeError> {
         let b = self.take(2)?;
         Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    #[cfg(test)]
+    pub fn bool(&mut self) -> Result<bool, DecodeError> {
+        Ok(self.take(1)?[0] != 0)
+    }
+
+    pub fn uuid(&mut self) -> Result<u128, DecodeError> {
+        let b = self.take(16)?;
+        let mut a = [0u8; 16];
+        a.copy_from_slice(b);
+        Ok(u128::from_be_bytes(a))
+    }
+
+    /// VarInt-length-prefixed byte array of at most `max` bytes. Borrowed.
+    pub fn prefixed(&mut self, what: &'static str, max: usize) -> Result<&'a [u8], DecodeError> {
+        let len = self.varint()?;
+        if len < 0 {
+            return Err(DecodeError::Negative(what));
+        }
+        let len = len as usize;
+        if len > max {
+            return Err(DecodeError::TooLong {
+                what,
+                max,
+                got: len,
+            });
+        }
+        self.take(len)
     }
 
     pub fn i64(&mut self) -> Result<i64, DecodeError> {
@@ -121,6 +163,7 @@ impl PacketWriter {
         self
     }
 
+    #[cfg(test)]
     pub fn string(&mut self, s: &str) -> &mut Self {
         self.varint(s.len() as i32);
         self.bytes(s.as_bytes())
@@ -133,6 +176,62 @@ impl PacketWriter {
         varint::encode(len, &mut out);
         out.extend_from_slice(&self.body);
         out
+    }
+}
+
+/// Reusable buffer for one packet body (`[VarInt id][fields]`), without the frame
+/// length: framing, compression and encryption happen in [`super::conn::Conn`].
+#[derive(Default)]
+pub struct Body {
+    buf: Vec<u8>,
+}
+
+impl Body {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Clears the buffer and writes the packet id.
+    pub fn start(&mut self, id: i32) -> &mut Self {
+        self.buf.clear();
+        varint::encode(id, &mut self.buf);
+        self
+    }
+
+    pub fn varint(&mut self, v: i32) -> &mut Self {
+        varint::encode(v, &mut self.buf);
+        self
+    }
+
+    pub fn bool(&mut self, v: bool) -> &mut Self {
+        self.buf.push(v as u8);
+        self
+    }
+
+    pub fn uuid(&mut self, v: u128) -> &mut Self {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+
+    pub fn bytes(&mut self, b: &[u8]) -> &mut Self {
+        self.buf.extend_from_slice(b);
+        self
+    }
+
+    /// VarInt length + bytes.
+    pub fn prefixed(&mut self, b: &[u8]) -> &mut Self {
+        self.varint(b.len() as i32);
+        self.bytes(b)
+    }
+
+    pub fn string(&mut self, s: &str) -> &mut Self {
+        self.prefixed(s.as_bytes())
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf
     }
 }
 
@@ -155,6 +254,37 @@ mod tests {
             r.string(3),
             Err(DecodeError::StringTooLong { .. })
         ));
+    }
+
+    #[test]
+    fn body_fields_roundtrip() {
+        let mut b = Body::default();
+        b.start(0x02)
+            .uuid(0x0123_4567_89ab_cdef_0011_2233_4455_6677)
+            .string("Notch")
+            .bool(true)
+            .prefixed(&[1, 2, 3]);
+        let mut r = Reader::new(b.as_bytes());
+        assert_eq!(r.varint().unwrap(), 0x02);
+        assert_eq!(r.uuid().unwrap(), 0x0123_4567_89ab_cdef_0011_2233_4455_6677);
+        assert_eq!(r.string(16).unwrap(), "Notch");
+        assert!(r.bool().unwrap());
+        assert_eq!(r.prefixed("x", 3).unwrap(), &[1, 2, 3]);
+        assert_eq!(r.remaining(), 0);
+
+        b.start(0).prefixed(&[0; 9]);
+        let mut r = Reader::new(&b.as_bytes()[1..]);
+        assert!(matches!(
+            r.prefixed("x", 8),
+            Err(DecodeError::TooLong { .. })
+        ));
+        let mut r = Reader::new(&[0x7f]); // claims 127 bytes, has none
+        assert!(matches!(
+            r.prefixed("x", 200),
+            Err(DecodeError::UnexpectedEof)
+        ));
+        let mut r = Reader::new(&[0xff, 0xff, 0xff, 0xff, 0x0f]); // -1
+        assert!(matches!(r.prefixed("x", 8), Err(DecodeError::Negative(_))));
     }
 
     #[test]

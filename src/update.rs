@@ -159,17 +159,7 @@ pub fn asset_name() -> String {
 }
 
 fn agent() -> ureq::Agent {
-    // ureq is built without its own crypto backend; use ring. Fails only if a provider
-    // is already installed, which is fine. rustls deprecates ring for lacking
-    // post-quantum key exchange; that does not matter for fetching public releases.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_global(Some(Duration::from_secs(180)))
-        .user_agent(format!("kilocore/{VERSION}"))
-        .build()
-        .into()
+    crate::http::agent(Duration::from_secs(10), Duration::from_secs(180))
 }
 
 fn api_get<T: serde::de::DeserializeOwned>(
@@ -177,19 +167,17 @@ fn api_get<T: serde::de::DeserializeOwned>(
     path: &str,
 ) -> Result<Option<T>, Error> {
     let url = format!("https://api.github.com/repos/{}/{path}", repo());
-    match agent
+    let mut resp = agent
         .get(&url)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
-        .call()
-    {
-        Ok(mut resp) => Ok(Some(resp.body_mut().read_json()?)),
+        .call()?;
+    match resp.status().as_u16() {
+        200 => Ok(Some(resp.body_mut().read_json()?)),
         // No release published yet, or the repository is private or gone.
-        Err(ureq::Error::StatusCode(404)) => Ok(None),
-        Err(ureq::Error::StatusCode(403 | 429)) => {
-            Err("GitHub API rate limit reached, try again later".into())
-        }
-        Err(e) => Err(e.into()),
+        404 => Ok(None),
+        403 | 429 => Err("GitHub API rate limit reached, try again later".into()),
+        other => Err(format!("GitHub API answered HTTP {other}").into()),
     }
 }
 
@@ -352,6 +340,9 @@ fn confirm(prompt: &str) -> io::Result<bool> {
 
 fn download(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>, Error> {
     let mut resp = agent.get(url).call()?;
+    if resp.status() != 200 {
+        return Err(format!("download {url}: HTTP {}", resp.status().as_u16()).into());
+    }
     Ok(resp.body_mut().with_config().limit(limit).read_to_vec()?)
 }
 

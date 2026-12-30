@@ -1,5 +1,7 @@
 //! TCP accept loop and per-connection state machine (Handshaking -> Status | Login).
 
+use crate::login::{self, LoginSettings};
+use crate::net::conn::Conn;
 use crate::net::frame::FrameReader;
 use crate::net::packets::{self, Handshake, NextState};
 use crate::status::StatusCache;
@@ -18,7 +20,8 @@ const LEGACY_PING: u8 = 0xFE;
 
 pub struct Shared {
     pub status: StatusCache,
-    pub login_disconnect: Vec<u8>,
+    pub login: LoginSettings,
+    /// Handshake and status must finish within this; login has its own timeout.
     pub timeout: Duration,
 }
 
@@ -41,10 +44,18 @@ pub async fn run(listener: TcpListener, shared: Arc<Shared>, max_connections: us
         let shared = shared.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            match tokio::time::timeout(shared.timeout, handle(stream, peer, &shared)).await {
+            let (conn, protocol) =
+                match tokio::time::timeout(shared.timeout, handle(stream, peer, &shared)).await {
+                    Ok(Ok(Some(login))) => login,
+                    Ok(Ok(None)) => return,
+                    Ok(Err(e)) => return tracing::debug!("{peer}: {e}"),
+                    Err(_) => return tracing::debug!("{peer}: timed out"),
+                };
+            let login = login::run(conn, peer, protocol, &shared.login);
+            match tokio::time::timeout(shared.login.timeout, login).await {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::debug!("{peer}: {e}"),
-                Err(_) => tracing::debug!("{peer}: timed out"),
+                Ok(Err(e)) => tracing::debug!("{peer}: login: {e}"),
+                Err(_) => tracing::debug!("{peer}: login timed out"),
             }
         });
     }
@@ -54,14 +65,20 @@ fn invalid(e: impl std::error::Error + Send + Sync + 'static) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
 }
 
-async fn handle(stream: TcpStream, peer: SocketAddr, shared: &Shared) -> io::Result<()> {
+/// Handshake, then status (answered here) or login (returned to the caller, which
+/// runs it under the login timeout).
+async fn handle(
+    stream: TcpStream,
+    peer: SocketAddr,
+    shared: &Shared,
+) -> io::Result<Option<(Conn, i32)>> {
     stream.set_nodelay(true)?;
     let mut stream = BufReader::with_capacity(512, stream);
     let mut frames = FrameReader::new(MAX_PRELOGIN_FRAME);
 
     let mut first = [0u8; 1];
     if stream.read(&mut first).await? == 0 {
-        return Ok(()); // port probe / TCP check
+        return Ok(None); // port probe / TCP check
     }
     if first[0] == LEGACY_PING {
         tracing::debug!("{peer}: legacy ping");
@@ -70,7 +87,7 @@ async fn handle(stream: TcpStream, peer: SocketAddr, shared: &Shared) -> io::Res
             .write_all(shared.status.legacy_response())
             .await?;
         stream.get_mut().shutdown().await?;
-        return Ok(());
+        return Ok(None);
     }
 
     let frame = frames.read_with_first(&mut stream, first[0]).await?;
@@ -85,12 +102,12 @@ async fn handle(stream: TcpStream, peer: SocketAddr, shared: &Shared) -> io::Res
     let protocol = hs.protocol_version;
 
     match hs.next_state {
-        NextState::Status => status(&mut stream, &mut frames, protocol, shared).await,
-        NextState::Login | NextState::Transfer => {
-            stream.get_mut().write_all(&shared.login_disconnect).await?;
-            stream.get_mut().shutdown().await?;
-            Ok(())
+        NextState::Status => {
+            status(&mut stream, &mut frames, protocol, shared).await?;
+            Ok(None)
         }
+        // Login Start usually arrives with the handshake; Conn keeps the buffered bytes.
+        NextState::Login | NextState::Transfer => Ok(Some((Conn::new(stream), protocol))),
     }
 }
 

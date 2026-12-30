@@ -1,0 +1,58 @@
+# kilocore configuration
+
+[network]
+# Address and port to listen on.
+bind = "0.0.0.0:25565"
+# Connections above this are dropped immediately.
+max_connections = 1024
+# A client must finish handshake + status/ping within this time.
+handshake_timeout_ms = 5000
+# 1 = single-threaded runtime (lowest overhead). 0 = one worker per CPU core.
+worker_threads = 1
+
+[status]
+# Shown next to the ping bars when the client's version does not match.
+version_name = "kilocore 0.1"
+# Protocol number to advertise. -1 echoes the client's own protocol, so every
+# client sees the server as compatible.
+protocol = -1
+max_players = 20
+online_players = 0
+# Names shown when hovering the player count. Empty = no hover list.
+player_sample = []
+
+# MOTD: one or two lines. Formatting codes use '&':
+#   &0-&9 &a-&f  colors        &l bold  &o italic  &n underline
+#   &m strikethrough  &k obfuscated  &r reset  &#RRGGBB hex color (1.16+)
+#   && literal '&'
+# Gradients (1.16+): <gradient:#ff5555:#5555ff>text</gradient>
+#   two or more stops, each #RGB, #RRGGBB or a color name (gold, aqua, ...);
+#   & format codes still work inside, e.g. "&l<gradient:gold:yellow:gold>Bold shine</gradient>"
+motd = ["KC Powered Minecraft Server"]
+# motd = ["<gradient:#00c6ff:#0072ff>KC Powered Minecraft Server</gradient>", "&7lightweight, written in Rust"]
+
+# Optional: a raw JSON text component; when set it replaces `motd`.
+# motd_json = '{"text":"Hello","color":"gold"}'
+
+# Server icon: a 64x64 PNG, path relative to this file. A missing file means no icon.
+icon = "server-icon.png"
+
+[login]
+# Verify players against Mojang's session servers (genuine accounts only).
+# false = offline mode: anyone can join with any name, UUIDs derived from the name.
+online_mode = true
+# Packets of at least this many bytes are zlib-compressed. -1 disables compression.
+compression_threshold = 256
+# A client must finish login and configuration within this time.
+timeout_ms = 30000
+# Shown to players once login and configuration are done (world loading is M3).
+disconnect_message = "&aLogin complete! &7World loading arrives in a later version."
+
+[update]
+# Look for a newer release on GitHub at startup and then every check_interval_hours
+# (0 = only at startup). A new version is announced in the log; nothing is installed
+# until you stop the server and run `kilocore update`.
+check = true
+check_interval_hours = 24
+# Also consider pre-releases (e.g. 0.3.0-rc.1).
+prereleases = false

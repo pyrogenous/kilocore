@@ -1,7 +1,5 @@
-//! Packets of the Handshaking and Status states.
-//!
-//! Note: nothing here is encrypted. Encryption only starts during Login
-//! (Encryption Request/Response), which is a later milestone.
+//! Packets of the Handshaking and Status states (never compressed or encrypted).
+//! Login and Configuration packets are in [`super::login`].
 
 use super::buf::{DecodeError, PacketWriter, Reader};
 
@@ -11,8 +9,6 @@ pub const HANDSHAKE_ID: i32 = 0x00;
 pub const STATUS_ID: i32 = 0x00;
 /// Ping Request / Pong Response id (state: Status).
 pub const PING_ID: i32 = 0x01;
-/// Clientbound Disconnect id (state: Login).
-pub const LOGIN_DISCONNECT_ID: i32 = 0x00;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NextState {
@@ -105,13 +101,6 @@ pub fn status_response(json: &str) -> Vec<u8> {
 pub fn pong(payload: i64) -> Vec<u8> {
     let mut w = PacketWriter::new(PING_ID, 8);
     w.i64(payload);
-    w.finish()
-}
-
-/// Encodes a Login Disconnect with a JSON text component reason.
-pub fn login_disconnect(reason_json: &str) -> Vec<u8> {
-    let mut w = PacketWriter::new(LOGIN_DISCONNECT_ID, reason_json.len() + 5);
-    w.string(reason_json);
     w.finish()
 }
 

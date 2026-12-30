@@ -1,4 +1,6 @@
 mod config;
+mod http;
+mod login;
 mod net;
 mod server;
 mod status;
@@ -97,10 +99,9 @@ fn start(config_path: PathBuf, started: Instant) -> Result<(), Box<dyn std::erro
         .map_err(|e| format!("config {}: {e}", config_path.display()))?;
 
     let status = status::StatusCache::build(&cfg.status)?;
-    let reason = text::to_component(&cfg.login.disconnect_message).to_string();
     let shared = Arc::new(server::Shared {
         status,
-        login_disconnect: net::packets::login_disconnect(&reason),
+        login: login::LoginSettings::new(&cfg.login),
         timeout: Duration::from_millis(cfg.network.handshake_timeout_ms),
     });
 
@@ -129,9 +130,14 @@ fn start(config_path: PathBuf, started: Instant) -> Result<(), Box<dyn std::erro
             .await
             .map_err(|e| format!("bind {}: {e}", cfg.network.bind))?;
         tracing::info!(
-            "kilocore v{} listening on {} (icon: {}) - ready in {:.1} ms",
+            "kilocore v{} listening on {} ({} mode, icon: {}) - ready in {:.1} ms",
             update::VERSION,
             listener.local_addr()?,
+            if shared.login.online_mode {
+                "online"
+            } else {
+                "offline"
+            },
             if shared.status.has_icon { "yes" } else { "no" },
             started.elapsed().as_secs_f64() * 1000.0
         );

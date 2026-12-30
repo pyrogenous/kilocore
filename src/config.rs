@@ -44,8 +44,15 @@ motd = ["KC Powered Minecraft Server"]
 icon = "server-icon.png"
 
 [login]
-# Shown to clients that try to join (login is a later milestone).
-disconnect_message = "&cThis server only answers pings for now."
+# Verify players against Mojang's session servers (genuine accounts only).
+# false = offline mode: anyone can join with any name, UUIDs derived from the name.
+online_mode = true
+# Packets of at least this many bytes are zlib-compressed. -1 disables compression.
+compression_threshold = 256
+# A client must finish login and configuration within this time.
+timeout_ms = 30000
+# Shown to players once login and configuration are done (world loading is M3).
+disconnect_message = "&aLogin complete! &7World loading arrives in a later version."
 
 [update]
 # Look for a newer release on GitHub at startup and then every check_interval_hours
@@ -94,7 +101,32 @@ pub struct Status {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Login {
+    #[serde(default = "default_true", alias = "online-mode")]
+    pub online_mode: bool,
+    #[serde(default = "default_compression_threshold")]
+    pub compression_threshold: i32,
+    #[serde(default = "default_login_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Base URL of the session server (for proxies and tests).
+    #[serde(default = "default_session_server")]
+    pub session_server: String,
     pub disconnect_message: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_compression_threshold() -> i32 {
+    256
+}
+
+fn default_login_timeout_ms() -> u64 {
+    30_000
+}
+
+fn default_session_server() -> String {
+    "https://sessionserver.mojang.com".into()
 }
 
 #[derive(Debug, Deserialize)]
@@ -150,6 +182,21 @@ mod tests {
         assert_eq!(cfg.network.bind, "0.0.0.0:25565");
         assert_eq!(cfg.status.motd, ["KC Powered Minecraft Server"]);
         assert!(cfg.update.check);
+        assert!(cfg.login.online_mode);
+        assert_eq!(cfg.login.compression_threshold, 256);
+    }
+
+    #[test]
+    fn m1_login_section_still_loads() {
+        let old = "[network]\nbind = \"x\"\nmax_connections = 1\nhandshake_timeout_ms = 1\nworker_threads = 1\n\
+                   [status]\nversion_name = \"v\"\nprotocol = -1\nmax_players = 1\nonline_players = 0\n\
+                   [login]\ndisconnect_message = \"bye\"\n";
+        let cfg: Config = toml::from_str(old).unwrap();
+        assert!(cfg.login.online_mode);
+        assert_eq!(cfg.login.timeout_ms, 30_000);
+        let alias: Login =
+            toml::from_str("online-mode = false\ndisconnect_message = \"x\"").unwrap();
+        assert!(!alias.online_mode);
     }
 
     #[test]

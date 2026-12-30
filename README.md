@@ -21,7 +21,7 @@ A Minecraft: Java Edition server written from scratch in Rust, built to use as l
 [Demo](https://github.com/user-attachments/assets/0a641750-d450-4724-9191-11c6fecc20be)
 
 > [!IMPORTANT]
-> Kilocore is at the first milestone (**M1**). It accepts connections and answers the server list ping (MOTD, player count, server icon). Players cannot join yet: a login attempt gets a configurable disconnect message.
+> Kilocore is at the second milestone (**M2**). It answers the server list ping and logs players in (online-mode authentication, encryption, compression, configuration), then disconnects them with a configurable message: there is no world to join until M3.
 
 ## Quick start
 
@@ -60,6 +60,18 @@ cd kilocore
 cargo run --release
 ```
 
+On Windows, `build.ps1` wraps the common builds:
+
+```powershell
+.\build.ps1            # release build, prints path and size
+.\build.ps1 -Check     # cargo fmt --check, clippy and tests first
+.\build.ps1 -Dev       # debug build
+.\build.ps1 -Package   # copy to dist/ as kilocore-<target>.exe with a .sha256
+.\build.ps1 -Run -- --version   # build, then run with the arguments after --
+```
+
+If a server started from `target/release` is still running, the script builds to `target/build` instead of failing on the locked file.
+
 ## Usage
 
 ```
@@ -91,7 +103,10 @@ motd = ["KC Powered Minecraft Server"]
 icon = "server-icon.png"      # 64x64 PNG, relative to server.toml; missing = no icon
 
 [login]
-disconnect_message = "&cThis server only answers pings for now."
+online_mode = true            # verify accounts with Mojang; false = offline mode
+compression_threshold = 256   # zlib-compress packets of at least this many bytes; -1 = off
+timeout_ms = 30000            # login and configuration must finish within this
+disconnect_message = "&aLogin complete! &7World loading arrives in a later version."
 
 [update]
 check = true
@@ -117,6 +132,10 @@ motd = ["<gradient:#00c6ff:#0072ff>KC Powered Minecraft Server</gradient>", "&7l
 ```
 
 For full control, `motd_json` takes a raw JSON text component and replaces `motd`.
+
+### Login
+
+Clients from 1.20.5 (protocol 766) onward can log in; older ones get an "Outdated client" message. In online mode the server generates its RSA key on the first login (a few milliseconds), encrypts the connection with AES/CFB8 and checks the player with Mojang's session server, so only genuine accounts get in. Offline mode skips all of that and derives each player's UUID from their name, like vanilla. Either way, the client goes through the configuration phase and is then disconnected with `disconnect_message`, because world loading is M3.
 
 ## Updates
 
@@ -158,8 +177,8 @@ The first run creates a Python virtual environment in `bench/.venv`. On hybrid C
 | # | Milestone | Scope | Status |
 |---|---|---|---|
 | M1 | Server list ping | TCP accept, handshake decode, status response and ping/pong, legacy 0xFE ping, MOTD with colors and gradients, 64x64 server icon, benchmark suite with PDF reports, self-update | ✅ Done |
-| M2 | Login | Login start, online-mode authentication, encryption (AES/CFB8), compression, configuration phase | ⏳ Next |
-| M3 | World | Join game, chunk generation and sending, player movement, keep-alive | 📋 Planned |
+| M2 | Login | Login start, online-mode authentication, encryption (AES/CFB8), compression, configuration phase | ✅ Done |
+| M3 | World | Registry data, finish configuration, join game, chunk generation and sending, player movement, keep-alive | ⏳ Next |
 | M4 | Many players | Player list, entity tracking, chat, broadcasts, scaling to many concurrent players at low CPU | 📋 Planned |
 | M5 | Persistence | Saving and loading worlds and player data | 📋 Planned |
 
