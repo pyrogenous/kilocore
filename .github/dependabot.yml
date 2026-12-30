@@ -1,0 +1,39 @@
+# Weekly dependency updates. Minor and patch updates of one ecosystem share a pull
+# request; a major update gets its own, because it may need code changes.
+version: 2
+updates:
+  # The server.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      server:
+        update-types: [minor, patch]
+
+  # Developer tools (a separate workspace with its own lock file).
+  - package-ecosystem: cargo
+    directory: /tools
+    schedule:
+      interval: weekly
+    groups:
+      tools:
+        update-types: [minor, patch]
+
+  # The VitePress site.
+  - package-ecosystem: npm
+    directory: /docs
+    schedule:
+      interval: weekly
+    groups:
+      docs:
+        update-types: [minor, patch]
+
+  # Actions used by the workflows.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        update-types: [minor, patch]
