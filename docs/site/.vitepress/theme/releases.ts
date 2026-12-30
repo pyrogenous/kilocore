@@ -84,8 +84,13 @@ export function latestStable(releases: Release[]): Release | undefined {
   return releases.find((r) => !r.prerelease) ?? releases[0]
 }
 
-export function platformOf(asset: Asset): Platform | undefined {
-  return PLATFORMS.find((p) => asset.name.includes(p.target))
+export function assetName(target: string): string {
+  return `kilocore-${target}${target.includes('windows') ? '.exe' : ''}`
+}
+
+/** Always the latest stable release, without asking the API. */
+export function downloadUrl(target: string): string {
+  return `https://github.com/${REPO}/releases/latest/download/${assetName(target)}`
 }
 
 // Best guess at the visitor's platform. Apple silicon Macs report "Intel" in

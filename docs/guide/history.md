@@ -1,0 +1,48 @@
+---
+description: Everything that has been built in Kilocore since the first commit, in order.
+---
+
+# The story so far
+
+Everything we have built since the start, in the order it happened. For the exact changes in each version, see the [releases on GitHub](https://github.com/pyrogenous/kilocore/releases).
+
+## First light: the server list
+
+Kilocore started as a small network program with one goal: appear in Minecraft's multiplayer list and answer as fast as possible. That gave us:
+
+- a server list entry with ping, player count and version
+- a message with [colors, exact shades and gradients](./motd), and a 64×64 icon
+- an answer for games from before 1.7, which use an older way of asking
+- a settings file that the server writes for you
+- [benchmarks](./performance) from day one, so "light" is a number and not a promise
+
+## v0.1.1: updates and downloads
+
+The first public version, on 29 December 2026.
+
+- `kilocore update` installs new versions after checking that the download is intact
+- the server tells you in the log when there is something new
+- ready-made files for Windows, Linux and macOS, on Intel, AMD and ARM
+- every change is tested automatically on Windows and Linux
+
+## v0.2.0: logging in and a world to walk in
+
+Released on 30 December 2026.
+
+- the MIT license, so anyone can use, change and share Kilocore
+- [login with real Minecraft accounts](./login), encryption and compression
+- offline mode for testing and proxies
+- [a flat world](./world) for Minecraft 26.1, 26.2 and 26.3, loading around you as you move
+- game mode and view distance settings
+- clear messages for players whose version is too old or not supported yet
+- the [developer tools](./tools): building, benchmarks and protocol data in one window
+
+## A home on the web
+
+- [kilomc.org](https://kilomc.org/) shows what Kilocore is, how fast it starts and how it compares to other servers
+- [downloads](https://kilomc.org/get/) that pick the right file for your computer
+- [a page to support the project](https://kilomc.org/contribute), and this guide
+
+## Next
+
+Seeing each other and chatting. Follow along in the [milestones](./milestones).

@@ -1,20 +1,51 @@
+---
+description: Kilocore is a Minecraft Java Edition server written from scratch in Rust. What it does today, what is missing and who it is for.
+---
+
 # What is Kilocore?
 
-Kilocore is a Minecraft: Java Edition server written from scratch in Rust. It does not reuse Mojang's server code: it speaks the network protocol directly and implements the game step by step.
+Kilocore is a server for Minecraft: Java Edition, written from scratch in Rust. It contains none of Mojang's server code. It speaks the same language as the game over the network, and rebuilds everything behind that one step at a time.
 
-The goal is to use as little CPU and memory as possible:
+The idea is simple: a Minecraft server should not need gigabytes of memory to sit there waiting for players.
 
-- **Low memory:** an idle server in about 5 to 6 MiB of RAM, with no garbage collector.
-- **Low CPU:** idle CPU near 0%, thousands of requests per second on a single core.
-- **Fast startup:** accepting connections in under 25 ms from a cold start.
-- **Single binary:** one self-contained executable of a few MiB, with no runtime to install.
-- **Predictable latency:** no GC pauses; asynchronous I/O on Tokio.
-- **Measured progress:** every milestone ships with benchmarks that check the goals above.
+- **It is small.** An empty server uses about 6 MiB of memory, and the program is a single file of about 3.4 MiB.
+- **It starts right away.** It answers its first player about 14 milliseconds after you launch it.
+- **It rests when you do.** With nobody connected, CPU use is close to zero.
+- **There is nothing to install.** No Java, no libraries. Download one file and run it.
 
-## Current state
+![Standing in a Kilocore world in Minecraft 26.2](/images/in-world.webp)
 
-The server answers the server list ping (MOTD, player count, icon) and logs players in, with online-mode authentication, encryption and compression. Players on 26.1 to 26.3 then join a flat world they can walk around in. They do not see each other yet, and nothing is saved. See [Milestones](./milestones).
+## What works today
 
-## Supported versions
+- Your server shows up in the multiplayer list, with a colorful message and an icon.
+- Players log in with their real Minecraft account, over an encrypted connection.
+- They join a flat world and can walk and fly around in it.
+- The server tells you when a new version is out, and can update itself.
 
-Clients from **26.1 to 26.3** (protocols 775 to 777) can join the world. Clients from **1.20.5** (protocol 766) can log in but are then disconnected with a message; older clients get an "Outdated client" message. The server list ping works for every version, including pre-1.7 clients.
+## What is missing
+
+Kilocore is young, and it is better you hear this now than after inviting your friends:
+
+- **Players cannot see each other yet**, and there is no chat. This is what we are working on next.
+- **Nothing is saved.** Everyone starts at the same spot each time they join.
+- **You cannot build.** The server ignores broken and placed blocks.
+- There are no mobs, commands, plugins or generated terrain.
+
+The [milestones](./milestones) show what comes next.
+
+## Is it for me?
+
+**Try it now** if you are curious, want to help, or like seeing how little a server can use.
+
+**Wait a little** if you want to play survival with friends. Use the official server or [Paper](https://papermc.io/) today and come back later. The [comparison on our home page](https://kilomc.org/) shows how the options differ.
+
+## Which Minecraft versions work?
+
+| Your Minecraft version | What happens |
+|---|---|
+| 26.1 to 26.3 | You can join and walk around. |
+| 1.20.5 to 1.21.11 | You can log in, then the server says goodbye with a message. |
+| Older than 1.20.5 | You see the server in the list, but cannot log in. |
+| Newer than 26.3 | You see the server in the list, but cannot join until we add that version. |
+
+Ready? [Set up your server](./getting-started). It takes about a minute.

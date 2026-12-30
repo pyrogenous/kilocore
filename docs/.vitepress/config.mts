@@ -1,26 +1,27 @@
 import { defineConfig } from 'vitepress'
 
-// GitHub Pages serves a project site under /<repo>/; with a custom domain it is /.
-// The deploy workflow passes the right value from actions/configure-pages.
-const base = process.env.DOCS_BASE ? process.env.DOCS_BASE.replace(/\/?$/, '/') : '/'
-
+// docs.kilomc.org. The home page and downloads (kilomc.org) are the separate site in site/.
 export default defineConfig({
-  base,
+  srcExclude: ['site/**'],
+  sitemap: { hostname: 'https://docs.kilomc.org' },
   lang: 'en-US',
-  title: 'Kilocore',
+  title: 'Documentation',
   description: 'A Minecraft: Java Edition server written from scratch in Rust, built to use as little CPU and memory as possible.',
   cleanUrls: true,
   lastUpdated: true,
   head: [
-    ['link', { rel: 'icon', type: 'image/webp', href: `${base}logo.webp` }],
-    ['meta', { name: 'theme-color', content: '#0ca678' }],
+    ['link', { rel: 'icon', sizes: '32x32', href: '/favicon.ico' }],
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
+    ['meta', { name: 'theme-color', content: '#0a0a0a' }],
   ],
   themeConfig: {
-    logo: '/logo.webp',
+    logo: { light: '/kilo-light.svg', dark: '/kilo-dark.svg', alt: 'KILO docs' },
+    siteTitle: false,
+    logoLink: '/guide/what-is-kilocore',
     nav: [
-      { text: 'Guide', link: '/guide/getting-started' },
-      { text: 'Milestones', link: '/guide/milestones' },
-      { text: 'Download', link: '/download' },
+      { text: 'Home', link: 'https://kilomc.org/', target: '_self' },
+      { text: 'Download', link: 'https://kilomc.org/get/', target: '_self' },
+      { text: 'Contribute', link: 'https://kilomc.org/contribute', target: '_self' },
     ],
     sidebar: [
       {
@@ -31,19 +32,26 @@ export default defineConfig({
         ],
       },
       {
-        text: 'Running a server',
+        text: 'Administration',
         items: [
           { text: 'Configuration', link: '/guide/configuration' },
           { text: 'MOTD and icon', link: '/guide/motd' },
-          { text: 'Login and online mode', link: '/guide/login' },
+          { text: 'Players and login', link: '/guide/login' },
+          { text: 'The world', link: '/guide/world' },
+          { text: 'Hosting', link: '/guide/hosting' },
           { text: 'Updates', link: '/guide/updates' },
+          { text: 'Troubleshooting', link: '/guide/troubleshooting' },
         ],
       },
       {
         text: 'Project',
         items: [
-          { text: 'Performance', link: '/guide/performance' },
           { text: 'Milestones', link: '/guide/milestones' },
+          { text: 'The story so far', link: '/guide/history' },
+          { text: 'Performance', link: '/guide/performance' },
+          { text: 'How it works', link: '/guide/how-it-works' },
+          { text: 'Contributing', link: '/guide/contributing' },
+          { text: 'Developer tools', link: '/guide/tools' },
           { text: 'Releasing', link: '/guide/releasing' },
         ],
       },

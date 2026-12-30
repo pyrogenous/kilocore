@@ -1,5 +1,11 @@
-# Builds the VitePress site in docs/ and deploys it to GitHub Pages.
-# One-time setup: Settings > Pages > Build and deployment > Source: "GitHub Actions".
+# Builds the two sites in docs/ and publishes them:
+#
+#   docs/       docs.kilomc.org   pushed to pyrogenous/kilocore-docs, served by its GitHub Pages
+#   docs/site/  kilomc.org        this repository's GitHub Pages
+#
+# A repository can only have one Pages site, hence the second repository. It holds
+# build output only. DOCS_DEPLOY_KEY is the private half of a deploy key with write
+# access to it.
 name: Docs
 
 on:
@@ -10,8 +16,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -32,21 +36,49 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: docs/package-lock.json
-      - id: pages
-        uses: actions/configure-pages@v6
       - run: npm ci
-      - name: Build
-        run: npm run build
-        env:
-          # "/kilocore" for a project site, empty with a custom domain.
-          DOCS_BASE: ${{ steps.pages.outputs.base_path }}/
+      - run: npm run build
+      - run: npm run site:build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docs
+          path: docs/.vitepress/dist
+          retention-days: 1
       - uses: actions/upload-pages-artifact@v5
         with:
-          path: docs/.vitepress/dist
+          path: docs/site/.vitepress/dist
 
-  deploy:
+  docs:
     needs: build
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: pyrogenous/kilocore-docs
+          ref: main
+          ssh-key: ${{ secrets.DOCS_DEPLOY_KEY }}
+      - run: git rm -rfq --ignore-unmatch .
+      - uses: actions/download-artifact@v4
+        with:
+          name: docs
+      - name: Publish
+        run: |
+          echo docs.kilomc.org > CNAME
+          touch .nojekyll
+          git add -A
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qm "Publish pyrogenous/kilocore@${GITHUB_SHA::7}"
+          git push
+
+  # After docs: the home page links and redirects there.
+  home:
+    needs: docs
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

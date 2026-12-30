@@ -1,25 +1,39 @@
+---
+description: How maintainers publish a new version of Kilocore.
+---
+
 # Releasing
 
-Versions follow [semver](https://semver.org/) and live in `Cargo.toml`. To publish one, start the **Release** workflow from the Actions tab and pick patch, minor or major, or use the [GitHub CLI](https://cli.github.com/):
+For maintainers. A release takes one click, and a computer on GitHub does the rest.
+
+## Publish a version
+
+1. Push everything to `master`. Releases are built from what is on GitHub, not from your computer.
+2. On GitHub, open **Actions**, choose **Release**, then **Run workflow**.
+3. Choose which part of the version to raise:
+
+| Choice | Example | For |
+|---|---|---|
+| `patch` | 0.2.0 to 0.2.1 | Fixes |
+| `minor` | 0.2.0 to 0.3.0 | New features |
+| `major` | 0.2.0 to 1.0.0 | Big changes that break old setups |
+
+With the [GitHub CLI](https://cli.github.com/) it is one line:
 
 ```sh
 gh workflow run release.yml -f bump=minor
 ```
 
-The workflow:
+## What happens then
 
-1. bumps the version, runs the tests, commits `Release vX.Y.Z` and pushes the `vX.Y.Z` tag;
-2. builds Windows x64, Linux x64 and ARM64 (static, musl) and macOS ARM64 and x64;
-3. publishes a GitHub release with the binaries, their `.sha256` files and generated notes.
+1. The version number goes up, the tests run, and the result is saved with a tag such as `v0.3.0`.
+2. The server is built for Windows, Linux and macOS, five files in all.
+3. A release appears on GitHub with those files, their checksums and a list of changes.
 
-Releases are built from the default branch on GitHub, so push first. If a build fails after the tag is pushed, re-run the failed jobs of that workflow run.
+Running servers notice it within a day, and the download page shows it by itself.
 
-## Documentation
+If a build fails after the tag was made, do not start over. Open the failed run and choose **Re-run failed jobs**.
 
-This site is built with [VitePress](https://vitepress.dev/) from the `docs/` folder and deployed to GitHub Pages on every push to `master` that changes it. To preview locally:
+## Publish the guide
 
-```sh
-cd docs
-npm install
-npm run dev
-```
+There is nothing to do: changes in `docs/` go online when they reach `master`.

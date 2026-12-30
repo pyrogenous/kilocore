@@ -1,29 +1,51 @@
+---
+description: How Kilocore tells you about new versions and how to install them.
+---
+
 # Updates
 
-The server checks GitHub for a newer release at startup and then every 24 hours, on a background thread, and logs a line when one is out:
+Kilocore looks for a new version when it starts, and once a day after that. When there is one, you see a line like this:
 
 ```
 WARN update available: v0.2.0 (running v0.1.1) - https://github.com/pyrogenous/kilocore/releases/tag/v0.2.0 - stop the server and run `kilocore update`
 ```
 
-It never installs anything by itself. To update, stop the server and run:
+It never installs anything on its own. You decide when.
+
+## Install an update
+
+Stop the server, then run:
 
 ```sh
-kilocore update           # shows the release notes and asks before installing
-kilocore update --check   # only reports whether an update exists
-kilocore update --yes     # installs without asking (for scripts)
-kilocore update --pre     # includes pre-releases
+kilocore update
 ```
 
-The updater downloads the binary for your platform, checks its SHA-256 against the release, and swaps it in place of the current executable. The previous binary is kept as `kilocore.old` (`kilocore.exe.old` on Windows) until the next start.
+It shows what is new and asks before it changes anything. Then it downloads the right file for your system, checks that it arrived intact (SHA-256), and replaces the old program. Your settings are not touched. Start the server again and you are done.
 
-## Settings
+| Command | What it does |
+|---|---|
+| `kilocore update` | Show what is new, ask, then install. |
+| `kilocore update --check` | Only tell me if there is something new. |
+| `kilocore update --yes` | Install without asking, for scripts. |
+| `kilocore update --pre` | Include test versions. |
+
+If you followed the [Linux service setup](./hosting#keep-it-running-on-linux), update like this:
+
+```sh
+sudo systemctl stop kilocore
+sudo -u kilocore /opt/kilocore/kilocore update
+sudo systemctl start kilocore
+```
+
+## Go back to the old version
+
+The previous program is kept next to the new one as `kilocore.old` (`kilocore.exe.old` on Windows) until the next start. If you need it, rename it back **before** starting the server. After that, get any version from the [releases page](https://github.com/pyrogenous/kilocore/releases).
+
+## Turn the check off
 
 ```toml
 [update]
-check = true
-check_interval_hours = 24   # 0 = only at startup
-prereleases = false
+check = false
 ```
 
-Set `KILOCORE_UPDATE_REPO=owner/name` to follow a fork.
+`check_interval_hours` changes how often it looks, with `0` meaning only at startup. If you maintain a fork, set the environment variable `KILOCORE_UPDATE_REPO=owner/name` to follow your own releases.

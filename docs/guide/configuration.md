@@ -1,56 +1,102 @@
+---
+description: Every setting in Kilocore's server.toml, with its default value and what it does.
+---
+
 # Configuration
 
-All settings live in `server.toml`, written with defaults on first start. Pass another file with `--config <path>`. Missing sections and keys fall back to their defaults, so configs from older versions keep working.
+Everything you can change is in `server.toml`, which the server writes on its first start. Edit it with any text editor, then restart the server: changes are only read at startup.
 
-## `[network]`
+To keep several setups side by side, give each its own file:
 
-| Key | Default | Meaning |
+```sh
+kilocore --config creative.toml
+```
+
+::: tip Made a mess of it?
+Rename or delete `server.toml` and start the server. You get a fresh one with the defaults.
+:::
+
+## The ones most people change
+
+```toml
+[status]
+motd = ["Welcome!"]     # the message in the server list
+max_players = 20        # the number shown in the server list
+
+[world]
+game_mode = "creative"  # survival, creative, adventure or spectator
+view_distance = 6       # how far players can see, in chunks
+```
+
+## `[network]` {#network}
+
+How the server listens for players.
+
+| Setting | Default | What it does |
 |---|---|---|
-| `bind` | `"0.0.0.0:25565"` | Address and port to listen on. |
-| `max_connections` | `1024` | Connections above this are dropped immediately. |
-| `handshake_timeout_ms` | `5000` | A client must finish the handshake and the status ping within this time. |
-| `worker_threads` | `1` | `1` runs single-threaded (lowest overhead); `0` uses one thread per CPU core. |
+| `bind` | `"0.0.0.0:25565"` | The address and port to listen on. `0.0.0.0` accepts players from anywhere; `127.0.0.1` only from this computer. |
+| `max_connections` | `1024` | The real limit on simultaneous connections, server list checks included. Anything above it is dropped. |
+| `handshake_timeout_ms` | `5000` | How long a new connection may take to say what it wants, in milliseconds. |
+| `worker_threads` | `1` | `1` uses a single thread, which costs the least. `0` uses one per CPU core. |
 
-## `[status]`
+## `[status]` {#status}
 
-| Key | Default | Meaning |
+What people see in the server list before they join.
+
+| Setting | Default | What it does |
 |---|---|---|
-| `version_name` | `"kilocore 0.1"` | Shown next to the ping bars when the client's version does not match. |
-| `protocol` | `-1` | Protocol number to advertise; `-1` echoes the client's, so every version sees the server as compatible. |
-| `max_players` | `20` | Shown in the server list. |
-| `online_players` | `0` | Shown in the server list. |
-| `player_sample` | `[]` | Names shown when hovering the player count. |
-| `motd` | `["KC Powered Minecraft Server"]` | One or two lines; see [MOTD and icon](./motd). |
-| `motd_json` | — | A raw JSON text component that replaces `motd`. |
-| `icon` | `"server-icon.png"` | A 64×64 PNG, relative to `server.toml`. Missing file = no icon. |
+| `motd` | `["KC Powered Minecraft Server"]` | One or two lines of text. See [MOTD and icon](./motd). |
+| `motd_json` | not set | A raw JSON text component that replaces `motd`. |
+| `icon` | `"server-icon.png"` | A 64×64 PNG, looked up next to `server.toml`. |
+| `max_players` | `20` | The maximum shown in the list. It is only a number for now and turns nobody away. |
+| `online_players` | `0` | The player count shown in the list. It is fixed and does not follow who is online yet. |
+| `player_sample` | `[]` | Names shown when you hover over the player count. |
+| `version_name` | `"kilocore 0.1"` | Shown when a player's version does not match. |
+| `protocol` | `-1` | The version the server claims to be. `-1` tells every player that theirs is fine. |
 
-## `[login]`
+## `[login]` {#login}
 
-| Key | Default | Meaning |
+Who gets in. [Players and login](./login) explains the choices.
+
+| Setting | Default | What it does |
 |---|---|---|
-| `online_mode` | `true` | Verify accounts with Mojang. `false` = offline mode. Also accepted as `online-mode`. |
-| `compression_threshold` | `256` | Packets of at least this many bytes are zlib-compressed; `-1` disables compression. |
-| `timeout_ms` | `30000` | Login and configuration must finish within this time. |
-| `session_server` | `"https://sessionserver.mojang.com"` | Session server base URL, for proxies and testing. |
-| `disconnect_message` | `"&eThis server needs…"` | Shown to 1.20.5 to 1.21.11 players, who can log in but not join the world. |
+| `online_mode` | `true` | Check every account with Mojang. `false` lets anyone in under any name. |
+| `compression_threshold` | `256` | Compress messages of at least this many bytes. `-1` turns compression off. |
+| `timeout_ms` | `30000` | How long logging in may take, in milliseconds. |
+| `disconnect_message` | `"&eThis server needs Minecraft 26.1 or newer to join the world."` | Shown to players whose version can log in but not join. Takes the same colors as the MOTD. |
+| `session_server` | `"https://sessionserver.mojang.com"` | Where accounts are checked. Only useful for proxies and testing. |
 
-See [Login and online mode](./login).
+## `[world]` {#world}
 
-## `[world]`
+What players find when they join. See [The world](./world).
 
-| Key | Default | Meaning |
+| Setting | Default | What it does |
 |---|---|---|
-| `view_distance` | `6` | Chunks sent around the player in each direction, from 2 to 32. |
 | `game_mode` | `"creative"` | `survival`, `creative`, `adventure` or `spectator`. |
-| `keep_alive_interval_ms` | `10000` | How often the server checks that the client still answers. |
-| `keep_alive_timeout_ms` | `30000` | A client that does not answer within this time is disconnected. |
+| `view_distance` | `6` | How many chunks players see in each direction, from 2 to 32. |
+| `keep_alive_interval_ms` | `10000` | How often the server checks that a player is still there. |
+| `keep_alive_timeout_ms` | `30000` | A player who does not answer within this time is disconnected. |
 
-## `[update]`
+## `[update]` {#update}
 
-| Key | Default | Meaning |
+How the server looks for new versions. See [Updates](./updates).
+
+| Setting | Default | What it does |
 |---|---|---|
-| `check` | `true` | Check GitHub for a newer release. |
-| `check_interval_hours` | `24` | How often to check after startup; `0` = only at startup. |
-| `prereleases` | `false` | Also consider pre-releases. |
+| `check` | `true` | Look for a newer release on GitHub. |
+| `check_interval_hours` | `24` | How often to look. `0` means only at startup. |
+| `prereleases` | `false` | Also mention test versions. |
 
-See [Updates](./updates).
+## When the file has a mistake
+
+The server refuses to start and points at the problem:
+
+```
+ERROR config server.toml: TOML parse error at line 57, column 13
+   |
+57 | game_mode = "god"
+   |             ^^^^^
+unknown variant `god`, expected one of `survival`, `creative`, `adventure`, `spectator`
+```
+
+Misspelled settings are reported the same way, so a typo is never silently ignored. You can leave out the whole `[world]` or `[update]` section, or any setting in them, to use the defaults. In the other sections, keep every setting the server wrote.
