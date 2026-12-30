@@ -1,6 +1,6 @@
 import { defineConfig } from 'vitepress'
 
-// docs.kilomc.org. The home page and downloads (kilomc.org) are the separate site in site/.
+// docs.kilomc.org. The home page and downloads (kilomc.org) live in pyrogenous/www-kilomc.
 export default defineConfig({
   srcExclude: ['site/**'],
   sitemap: { hostname: 'https://docs.kilomc.org' },
