@@ -2,7 +2,7 @@
 
 ## Download
 
-Download the binary for your platform from the [latest release](https://github.com/pyrogenous/kilocore/releases/latest) and run it.
+Download the binary for your platform from the [download page](/download) and run it.
 
 ::: code-group
 
@@ -66,14 +66,16 @@ cd kilocore
 cargo run --release
 ```
 
-On Windows, `build.ps1` wraps the common builds:
+The developer tools in `tools/` wrap the common builds, benchmarks and data generation in a window, and every job is also a command:
 
-```powershell
-.\build.ps1            # release build, prints path and size
-.\build.ps1 -Check     # cargo fmt --check, clippy and tests first
-.\build.ps1 -Dev       # debug build
-.\build.ps1 -Package   # copy to dist/ as kilocore-<target>.exe with a .sha256
-.\build.ps1 -Run -- --version   # build, then run with the arguments after --
+```sh
+cd tools
+cargo run --release                         # open the window
+cargo run --release -- build                # release build, prints path and size
+cargo run --release -- build --check        # cargo fmt --check, clippy and tests first
+cargo run --release -- build --dev          # debug build
+cargo run --release -- build --package      # copy to dist/ as kilocore-<target> with a .sha256
+cargo run --release -- build --run -- --version   # build, then run with the arguments after --
 ```
 
-If a server started from `target/release` is still running, the script builds to `target/build` instead of failing on the locked file.
+If a server started from `target/release` is still running on Windows, the tool builds to `target/build` instead of failing on the locked file.

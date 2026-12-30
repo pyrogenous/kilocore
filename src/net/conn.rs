@@ -2,7 +2,7 @@
 //! AES/CFB8 encryption, over reusable buffers (no allocation per packet once the
 //! buffers have grown to the connection's largest packet).
 
-use super::compression::{self, decompress_into};
+use super::compression::{self, Prebuilt, decompress_into};
 use super::crypto::Cfb8;
 use super::varint::{self, VarIntError};
 use std::io;
@@ -151,6 +151,41 @@ impl Conn {
         }
     }
 
+    /// Queues the packet `head ++ p.tail()` without compressing the tail again (see
+    /// [`Prebuilt`]). Used for chunks: same bytes on the wire as [`Self::queue`].
+    pub fn queue_prebuilt(&mut self, head: &[u8], p: &Prebuilt) {
+        let start = self.wbuf.len();
+        let len = head.len() + p.tail().len();
+        match self.compression {
+            Some(t) if len >= t => {
+                let data_len = len as i32;
+                let frame = varint::encoded_len(data_len) + p.zlib_len(head.len());
+                varint::encode(frame as i32, &mut self.wbuf);
+                varint::encode(data_len, &mut self.wbuf);
+                p.write_zlib(head, &mut self.wbuf);
+            }
+            Some(_) => {
+                varint::encode(len as i32 + 1, &mut self.wbuf);
+                self.wbuf.push(0);
+                self.wbuf.extend_from_slice(head);
+                self.wbuf.extend_from_slice(p.tail());
+            }
+            None => {
+                varint::encode(len as i32, &mut self.wbuf);
+                self.wbuf.extend_from_slice(head);
+                self.wbuf.extend_from_slice(p.tail());
+            }
+        }
+        if let Some(c) = &mut self.encrypt {
+            c.encrypt(&mut self.wbuf[start..]);
+        }
+    }
+
+    /// Bytes queued but not yet flushed.
+    pub fn pending(&self) -> usize {
+        self.wbuf.len()
+    }
+
     pub async fn flush(&mut self) -> io::Result<()> {
         if !self.wbuf.is_empty() {
             self.stream.write_all(&self.wbuf).await?;
@@ -242,6 +277,31 @@ mod tests {
 
         drop(a);
         assert!(b.read_packet().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn prebuilt_packets_read_like_normal_ones() {
+        let tail: Vec<u8> = (0..20_000u32).map(|i| (i / 100) as u8).collect();
+        let p = Prebuilt::new(tail.clone());
+        let head = [0x2e, 0, 0, 0, 1, 0xff, 0xff, 0xff, 0xfe];
+        let mut want = head.to_vec();
+        want.extend_from_slice(&tail);
+
+        let (mut a, mut b) = pair().await;
+        a.queue_prebuilt(&head, &p);
+        a.flush().await.unwrap();
+        assert_eq!(b.read_packet().await.unwrap().unwrap(), &want[..]);
+
+        a.enable_compression(256);
+        b.enable_compression(256);
+        a.enable_encryption(&[9; 16]);
+        b.enable_encryption(&[9; 16]);
+        a.queue_prebuilt(&head, &p);
+        let small = Prebuilt::new(vec![1, 2, 3]);
+        a.queue_prebuilt(&[0x07], &small);
+        a.flush().await.unwrap();
+        assert_eq!(b.read_packet().await.unwrap().unwrap(), &want[..]);
+        assert_eq!(b.read_packet().await.unwrap().unwrap(), &[0x07, 1, 2, 3]);
     }
 
     #[tokio::test]

@@ -20,7 +20,7 @@ export default defineConfig({
     nav: [
       { text: 'Guide', link: '/guide/getting-started' },
       { text: 'Milestones', link: '/guide/milestones' },
-      { text: 'Download', link: 'https://github.com/pyrogenous/kilocore/releases/latest' },
+      { text: 'Download', link: '/download' },
     ],
     sidebar: [
       {

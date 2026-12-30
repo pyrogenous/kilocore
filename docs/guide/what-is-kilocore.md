@@ -13,8 +13,8 @@ The goal is to use as little CPU and memory as possible:
 
 ## Current state
 
-The server answers the server list ping (MOTD, player count, icon) and logs players in, with online-mode authentication, encryption and compression. After the configuration phase it disconnects them with a configurable message, because world loading is the next milestone. See [Milestones](./milestones).
+The server answers the server list ping (MOTD, player count, icon) and logs players in, with online-mode authentication, encryption and compression. Players on 26.1 to 26.3 then join a flat world they can walk around in. They do not see each other yet, and nothing is saved. See [Milestones](./milestones).
 
 ## Supported versions
 
-Logins work for clients from **1.20.5** (protocol 766) onward; older clients get an "Outdated client" message. The server list ping works for every version, including pre-1.7 clients.
+Clients from **26.1 to 26.3** (protocols 775 to 777) can join the world. Clients from **1.20.5** (protocol 766) can log in but are then disconnected with a message; older clients get an "Outdated client" message. The server list ping works for every version, including pre-1.7 clients.

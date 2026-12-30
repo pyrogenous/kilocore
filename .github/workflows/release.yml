@@ -2,7 +2,7 @@
 # GitHub release with the binaries and their SHA-256 files (used by `kilocore update`).
 #
 # Start it from the Actions tab ("Release" > "Run workflow", pick patch/minor/major)
-# or locally with `.\release.ps1`.
+# or with `gh workflow run release.yml -f bump=patch`.
 name: Release
 
 on:
@@ -43,7 +43,7 @@ jobs:
         env:
           BUMP: ${{ inputs.bump }}
         run: |
-          version=$(python3 scripts/bump_version.py "$BUMP")
+          version=$(cargo run --quiet --locked --manifest-path tools/Cargo.toml -p bump -- "$BUMP")
           if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
             echo "::error::tag v$version already exists"
             exit 1

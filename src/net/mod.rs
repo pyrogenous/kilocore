@@ -1,4 +1,5 @@
 pub mod buf;
+pub mod chunk;
 pub mod compression;
 pub mod conn;
 pub mod crypto;
@@ -6,7 +7,9 @@ pub mod frame;
 pub mod login;
 pub mod nbt;
 pub mod packets;
+pub mod play;
 pub mod varint;
+pub mod versions;
 
 /// Lowercase hex of `bytes`.
 pub fn hex(bytes: &[u8]) -> String {

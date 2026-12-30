@@ -32,9 +32,18 @@ All settings live in `server.toml`, written with defaults on first start. Pass a
 | `compression_threshold` | `256` | Packets of at least this many bytes are zlib-compressed; `-1` disables compression. |
 | `timeout_ms` | `30000` | Login and configuration must finish within this time. |
 | `session_server` | `"https://sessionserver.mojang.com"` | Session server base URL, for proxies and testing. |
-| `disconnect_message` | `"&aLogin complete! …"` | Shown to players after configuration, until world loading exists. |
+| `disconnect_message` | `"&eThis server needs…"` | Shown to 1.20.5 to 1.21.11 players, who can log in but not join the world. |
 
 See [Login and online mode](./login).
+
+## `[world]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `view_distance` | `6` | Chunks sent around the player in each direction, from 2 to 32. |
+| `game_mode` | `"creative"` | `survival`, `creative`, `adventure` or `spectator`. |
+| `keep_alive_interval_ms` | `10000` | How often the server checks that the client still answers. |
+| `keep_alive_timeout_ms` | `30000` | A client that does not answer within this time is disconnected. |
 
 ## `[update]`
 

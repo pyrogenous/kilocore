@@ -16,8 +16,8 @@ hero:
       text: Why Kilocore?
       link: /guide/what-is-kilocore
     - theme: alt
-      text: GitHub
-      link: https://github.com/pyrogenous/kilocore
+      text: Download
+      link: /download
 
 features:
   - icon: 🪶

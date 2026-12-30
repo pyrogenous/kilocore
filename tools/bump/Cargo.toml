@@ -1,0 +1,9 @@
+[package]
+name = "bump"
+version = "0.1.0"
+description = "Bumps the kilocore version in Cargo.toml and Cargo.lock (used by the release workflow)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

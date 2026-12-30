@@ -5,8 +5,12 @@ use super::packets::PacketError;
 
 /// Oldest protocol whose Login and Configuration packets we speak: 1.20.5.
 pub const MIN_PROTOCOL: i32 = 766;
-/// Newest protocol the packet layouts below were checked against: 1.21.11.
-pub const MAX_KNOWN_PROTOCOL: i32 = 774;
+/// Newest protocol the packet layouts below were checked against: 26.3.
+pub const MAX_KNOWN_PROTOCOL: i32 = 777;
+/// 26.2: Login Success gains a trailing Session ID.
+pub const SESSION_ID_PROTOCOL: i32 = 776;
+/// 26.3: a new Configuration packet shifts Feature Flags and Select Known Packs by one.
+pub const CONFIG_SHIFT_PROTOCOL: i32 = 777;
 
 pub mod serverbound {
     pub const LOGIN_START: i32 = 0x00;
@@ -32,25 +36,50 @@ pub mod clientbound {
 
     pub const CONFIG_PLUGIN_MESSAGE: i32 = 0x01;
     pub const CONFIG_DISCONNECT: i32 = 0x02;
-    pub const FEATURE_FLAGS: i32 = 0x0C;
-    pub const SELECT_KNOWN_PACKS: i32 = 0x0E;
+
+    /// Feature Flags: 0x0C up to 26.2, 0x0D since 26.3.
+    pub fn feature_flags(protocol: i32) -> i32 {
+        if protocol >= super::CONFIG_SHIFT_PROTOCOL {
+            0x0D
+        } else {
+            0x0C
+        }
+    }
+
+    /// Select Known Packs: 0x0E up to 26.2, 0x0F since 26.3.
+    pub fn select_known_packs(protocol: i32) -> i32 {
+        if protocol >= super::CONFIG_SHIFT_PROTOCOL {
+            0x0F
+        } else {
+            0x0E
+        }
+    }
 }
 
-/// Game version for a protocol number, as used in the `minecraft:core` known pack.
-/// Best effort: a mismatch only means the client reports no shared packs.
-pub fn version_name(protocol: i32) -> &'static str {
+/// Every game version that speaks a protocol number, oldest first. The
+/// `minecraft:core` known pack carries the client's exact version (26.1.2, not
+/// 26.1), so Select Known Packs offers all of them and the client confirms its own.
+pub fn version_names(protocol: i32) -> &'static [&'static str] {
     match protocol {
-        766 => "1.20.6",
-        767 => "1.21.1",
-        768 => "1.21.3",
-        769 => "1.21.4",
-        770 => "1.21.5",
-        771 => "1.21.6",
-        772 => "1.21.8",
-        773 => "1.21.10",
-        774 => "1.21.11",
-        _ => "unknown",
+        766 => &["1.20.5", "1.20.6"],
+        767 => &["1.21", "1.21.1"],
+        768 => &["1.21.2", "1.21.3"],
+        769 => &["1.21.4"],
+        770 => &["1.21.5"],
+        771 => &["1.21.6"],
+        772 => &["1.21.7", "1.21.8"],
+        773 => &["1.21.9", "1.21.10"],
+        774 => &["1.21.11"],
+        775 => &["26.1", "26.1.1", "26.1.2"],
+        776 => &["26.2"],
+        777 => &["26.3"],
+        _ => &["unknown"],
     }
+}
+
+/// Newest game version for a protocol number, for logs.
+pub fn version_name(protocol: i32) -> &'static str {
+    version_names(protocol).last().copied().unwrap_or("unknown")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -124,7 +153,17 @@ pub fn set_compression(b: &mut Body, threshold: usize) {
         .varint(threshold.min(i32::MAX as usize) as i32);
 }
 
-pub fn login_success(b: &mut Body, p: &Profile, protocol: i32) {
+/// Login Success (`minecraft:login_finished`). The layout depends on the protocol:
+///
+/// | Protocol          | After the game profile        |
+/// |-------------------|-------------------------------|
+/// | 766–767 (1.20.5–1.21.1) | Strict Error Handling: Boolean |
+/// | 768–775 (1.21.2–26.1)   | nothing                  |
+/// | 776+ (26.2+)            | Session ID: UUID         |
+///
+/// The client rejects the packet ("Failed to decode packet") if a field is
+/// missing or any byte is left over, so this must match the client exactly.
+pub fn login_success(b: &mut Body, p: &Profile, session_id: u128, protocol: i32) {
     b.start(clientbound::LOGIN_SUCCESS)
         .uuid(p.uuid)
         .string(&p.name)
@@ -140,6 +179,9 @@ pub fn login_success(b: &mut Body, p: &Profile, protocol: i32) {
     if matches!(protocol, 766 | 767) {
         b.bool(false);
     }
+    if protocol >= SESSION_ID_PROTOCOL {
+        b.uuid(session_id);
+    }
 }
 
 pub fn config_plugin_message(b: &mut Body, channel: &str, data: &[u8]) {
@@ -148,18 +190,19 @@ pub fn config_plugin_message(b: &mut Body, channel: &str, data: &[u8]) {
         .bytes(data);
 }
 
-pub fn feature_flags(b: &mut Body) {
-    b.start(clientbound::FEATURE_FLAGS)
+pub fn feature_flags(b: &mut Body, protocol: i32) {
+    b.start(clientbound::feature_flags(protocol))
         .varint(1)
         .string("minecraft:vanilla");
 }
 
 pub fn select_known_packs(b: &mut Body, protocol: i32) {
-    b.start(clientbound::SELECT_KNOWN_PACKS)
-        .varint(1)
-        .string("minecraft")
-        .string("core")
-        .string(version_name(protocol));
+    let names = version_names(protocol);
+    b.start(clientbound::select_known_packs(protocol))
+        .varint(names.len() as i32);
+    for name in names {
+        b.string("minecraft").string("core").string(name);
+    }
 }
 
 /// `reason_nbt` is a text component in network NBT (see [`super::nbt`]).
@@ -263,7 +306,7 @@ mod tests {
             }],
         };
         let mut b = Body::default();
-        login_success(&mut b, &p, 769);
+        login_success(&mut b, &p, 99, 769);
         let mut expected = vec![0x02];
         expected.extend(1u128.to_be_bytes());
         expected.extend([5]);
@@ -273,9 +316,61 @@ mod tests {
         expected.extend([1, b'v', 1, 1, b's']);
         assert_eq!(b.as_bytes(), &expected[..]);
 
-        // 1.21.1 has the trailing strict-error-handling flag.
-        login_success(&mut b, &p, 767);
-        assert_eq!(b.as_bytes().len(), expected.len() + 1);
+        // 1.21.2 to 26.1: the profile and nothing else.
+        for protocol in [768, 774, 775] {
+            login_success(&mut b, &p, 99, protocol);
+            assert_eq!(b.as_bytes(), &expected[..], "protocol {protocol}");
+        }
+
+        // 1.20.5 and 1.21.1: trailing Strict Error Handling (false).
+        for protocol in [766, 767] {
+            login_success(&mut b, &p, 99, protocol);
+            let mut with_flag = expected.clone();
+            with_flag.push(0);
+            assert_eq!(b.as_bytes(), &with_flag[..], "protocol {protocol}");
+        }
+
+        // 26.2 and 26.3: trailing Session ID.
+        for protocol in [776, 777] {
+            login_success(&mut b, &p, 99, protocol);
+            let mut with_session = expected.clone();
+            with_session.extend(99u128.to_be_bytes());
+            assert_eq!(b.as_bytes(), &with_session[..], "protocol {protocol}");
+        }
+    }
+
+    #[test]
+    fn configuration_ids_shift_in_26_3() {
+        let mut b = Body::default();
+        for (protocol, flags, packs) in [
+            (766, 0x0C, 0x0E),
+            (775, 0x0C, 0x0E),
+            (776, 0x0C, 0x0E),
+            (777, 0x0D, 0x0F),
+        ] {
+            feature_flags(&mut b, protocol);
+            assert_eq!(b.as_bytes()[0], flags, "protocol {protocol}");
+            select_known_packs(&mut b, protocol);
+            assert_eq!(b.as_bytes()[0], packs, "protocol {protocol}");
+        }
+        select_known_packs(&mut b, 777);
+        let mut r = Reader::new(&b.as_bytes()[1..]);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.string(64).unwrap(), "minecraft");
+        assert_eq!(r.string(64).unwrap(), "core");
+        assert_eq!(r.string(64).unwrap(), "26.3");
+        assert_eq!(r.remaining(), 0);
+
+        select_known_packs(&mut b, 775);
+        let mut r = Reader::new(&b.as_bytes()[1..]);
+        assert_eq!(r.varint().unwrap(), 3);
+        for name in ["26.1", "26.1.1", "26.1.2"] {
+            assert_eq!(r.string(64).unwrap(), "minecraft");
+            assert_eq!(r.string(64).unwrap(), "core");
+            assert_eq!(r.string(64).unwrap(), name);
+        }
+        assert_eq!(r.remaining(), 0);
+        assert_eq!(version_name(775), "26.1.2");
     }
 
     #[test]

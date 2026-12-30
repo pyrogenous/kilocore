@@ -1,0 +1,26 @@
+[package]
+name = "kilotools"
+version = "0.1.0"
+description = "kilocore developer tools: build, benchmark and protocol data generation"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = "0.4.46"
+clap = { version = "4.6.10", features = ["derive"] }
+eframe = "0.38.1"
+png = "0.18.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+sysinfo = "0.40.5"
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "net", "io-util", "time"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Diagnostics_ToolHelp", "Win32_System_SystemInformation"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.192"

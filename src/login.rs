@@ -1,7 +1,8 @@
 //! Login and Configuration states: Login Start, optional online-mode authentication
 //! (encryption + Mojang session server), compression, Login Success, then the
-//! Configuration exchange. World loading is M3, so the player is disconnected with
-//! a configurable message once configuration has been negotiated.
+//! Configuration exchange. Clients whose protocol has world data (26.1–26.3) get the
+//! registries and go on to [`crate::play`]; older ones are disconnected with the
+//! configured message once configuration has been negotiated.
 
 use crate::config;
 use crate::net::buf::{Body, Reader};
@@ -10,6 +11,8 @@ use crate::net::crypto::{self, ServerKey};
 use crate::net::login::{self as pkt, Profile, Property, serverbound};
 use crate::net::nbt;
 use crate::net::packets::split_id;
+use crate::net::{play as play_pkt, versions};
+use crate::play::{self, PlaySettings};
 use crate::text;
 use serde::Deserialize;
 use std::io;
@@ -27,6 +30,7 @@ const MSG_OUTDATED: &str = "Outdated client! Please use 1.20.5 or newer.";
 const MSG_BAD_NAME: &str = "Invalid player name.";
 const MSG_NOT_VERIFIED: &str = "Failed to verify username!";
 const MSG_AUTH_DOWN: &str = "Authentication servers are down. Please try again later, sorry!";
+const MSG_NO_KNOWN_PACK: &str = "This server sends the world's data from the vanilla data pack, which your client did not confirm. Please use an unmodified client.";
 
 pub struct LoginSettings {
     pub online_mode: bool,
@@ -38,10 +42,11 @@ pub struct LoginSettings {
     /// Generated on the first online-mode login, so idle servers never pay for it.
     key: OnceCell<Arc<ServerKey>>,
     http: OnceLock<ureq::Agent>,
+    pub play: PlaySettings,
 }
 
 impl LoginSettings {
-    pub fn new(cfg: &config::Login) -> Self {
+    pub fn new(cfg: &config::Login, play: PlaySettings) -> Self {
         let mut final_reason = Vec::new();
         nbt::write_text(
             &text::to_component(&cfg.disconnect_message),
@@ -55,6 +60,7 @@ impl LoginSettings {
             final_reason,
             key: OnceCell::new(),
             http: OnceLock::new(),
+            play,
         }
     }
 
@@ -101,16 +107,34 @@ async fn reject(mut conn: Conn, body: &mut Body, reason: &str) -> io::Result<()>
     conn.close().await
 }
 
-pub async fn run(
+/// A player who finished Configuration and enters the world.
+struct Joined {
+    conn: Conn,
+    profile: Profile,
+    version: &'static versions::Version,
+}
+
+/// Login and Configuration under the login timeout, then Play without one.
+pub async fn run(conn: Conn, peer: SocketAddr, protocol: i32, s: &LoginSettings) -> io::Result<()> {
+    let joined = tokio::time::timeout(s.timeout, negotiate(conn, peer, protocol, s))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "login timed out"))??;
+    match joined {
+        Some(j) => play::run(j.conn, peer, &j.profile, j.version, &s.play, s.online_mode).await,
+        None => Ok(()),
+    }
+}
+
+async fn negotiate(
     mut conn: Conn,
     peer: SocketAddr,
     protocol: i32,
     s: &LoginSettings,
-) -> io::Result<()> {
+) -> io::Result<Option<Joined>> {
     let mut body = Body::with_capacity(512);
     if protocol < pkt::MIN_PROTOCOL {
         tracing::debug!("{peer}: login with old protocol {protocol}");
-        return reject(conn, &mut body, MSG_OUTDATED).await;
+        return reject(conn, &mut body, MSG_OUTDATED).await.map(|()| None);
     }
     if protocol > pkt::MAX_KNOWN_PROTOCOL {
         tracing::debug!("{peer}: protocol {protocol} is newer than tested, trying anyway");
@@ -123,7 +147,7 @@ pub async fn run(
     let start = pkt::LoginStart::decode(r).map_err(invalid)?;
     let name = start.name.to_owned();
     if !pkt::valid_name(&name) {
-        return reject(conn, &mut body, MSG_BAD_NAME).await;
+        return reject(conn, &mut body, MSG_BAD_NAME).await.map(|()| None);
     }
 
     let profile = if s.online_mode {
@@ -131,7 +155,7 @@ pub async fn run(
             Ok(p) => p,
             Err(reason) => {
                 tracing::info!("{name} ({peer}) failed authentication: {reason}");
-                return reject(conn, &mut body, reason).await;
+                return reject(conn, &mut body, reason).await.map(|()| None);
             }
         }
     } else {
@@ -147,7 +171,9 @@ pub async fn run(
         conn.queue(body.as_bytes());
         conn.enable_compression(threshold);
     }
-    pkt::login_success(&mut body, &profile, protocol);
+    // 26.2+ clients read a Session ID after the profile; any fresh value works.
+    let session_id = u128::from_be_bytes(crypto::random::<16>());
+    pkt::login_success(&mut body, &profile, session_id, protocol);
     conn.send(body.as_bytes()).await?;
     tracing::info!(
         "{} ({}) logged in from {peer} ({}, {} / protocol {protocol})",
@@ -164,7 +190,7 @@ pub async fn run(
             other => return Err(invalid(format!("unexpected login packet 0x{other:02x}"))),
         }
     }
-    configuration(conn, &mut body, &profile, protocol, s).await
+    configuration(conn, &mut body, profile, protocol, s).await
 }
 
 /// Encryption handshake and session-server check. The outer `Err` is an I/O or
@@ -275,15 +301,15 @@ fn has_joined(
 async fn configuration(
     mut conn: Conn,
     body: &mut Body,
-    profile: &Profile,
+    profile: Profile,
     protocol: i32,
     s: &LoginSettings,
-) -> io::Result<()> {
+) -> io::Result<Option<Joined>> {
     let mut brand = Body::default();
     brand.start(0).string(SERVER_BRAND); // reuse the writer for the String payload
     pkt::config_plugin_message(body, "minecraft:brand", &brand.as_bytes()[1..]);
     conn.queue(body.as_bytes());
-    pkt::feature_flags(body);
+    pkt::feature_flags(body, protocol);
     conn.queue(body.as_bytes());
     pkt::select_known_packs(body, protocol);
     conn.send(body.as_bytes()).await?;
@@ -291,7 +317,7 @@ async fn configuration(
     // The client sends Client Information and its brand on entering this state, and
     // answers Select Known Packs. That answer ends what M2 negotiates.
     let mut client_brand = None;
-    loop {
+    let shared = loop {
         let (id, r) = next(&mut conn).await?;
         match id {
             serverbound::CONFIG_PLUGIN_MESSAGE => {
@@ -303,7 +329,7 @@ async fn configuration(
             serverbound::KNOWN_PACKS => {
                 let shared = pkt::decode_known_packs(r).map_err(invalid)?;
                 tracing::debug!("{}: client shares {shared} known pack(s)", profile.name);
-                break;
+                break shared;
             }
             serverbound::CLIENT_INFORMATION
             | serverbound::CONFIG_COOKIE_RESPONSE
@@ -316,15 +342,58 @@ async fn configuration(
                 profile.name
             ),
         }
+    };
+    let brand = client_brand.as_deref().unwrap_or("unknown");
+
+    let Some(v) = versions::get(protocol) else {
+        tracing::info!(
+            "{} finished configuration (client: {brand}); protocol {protocol} has no world support, disconnecting",
+            profile.name,
+        );
+        pkt::config_disconnect(body, &s.final_reason);
+        conn.queue(body.as_bytes());
+        return conn.close().await.map(|()| None);
+    };
+    if shared == 0 {
+        // Registry entries are sent by name only, which needs the client's own copy
+        // of the vanilla data pack for exactly this version.
+        tracing::info!(
+            "{} does not share the vanilla data pack, disconnecting",
+            profile.name
+        );
+        let mut reason = Vec::new();
+        nbt::write_text(&text::to_component(MSG_NO_KNOWN_PACK), &mut reason);
+        pkt::config_disconnect(body, &reason);
+        conn.queue(body.as_bytes());
+        return conn.close().await.map(|()| None);
     }
-    tracing::info!(
-        "{} finished configuration (client: {}), disconnecting until world loading exists (M3)",
-        profile.name,
-        client_brand.as_deref().unwrap_or("unknown")
-    );
-    pkt::config_disconnect(body, &s.final_reason);
-    conn.queue(body.as_bytes());
-    conn.close().await
+
+    for r in v.data.registries {
+        play_pkt::registry_data(body, v, r);
+        conn.queue(body.as_bytes());
+    }
+    let mut head = Vec::with_capacity(5);
+    crate::net::varint::encode(v.data.ids.cfg_update_tags, &mut head);
+    conn.queue_prebuilt(&head, s.play.tags(v));
+    play_pkt::finish_configuration(body, v);
+    conn.send(body.as_bytes()).await?;
+    loop {
+        let (id, _) = next(&mut conn).await?;
+        if id == v.data.ids.cfg_sb_finish {
+            break;
+        }
+        // Client Information, brand, Keep-Alive answers and the like: nothing to do.
+        tracing::trace!(
+            "{}: configuration packet 0x{id:02x} before finish",
+            profile.name
+        );
+    }
+    tracing::debug!("{} finished configuration (client: {brand})", profile.name);
+    Ok(Some(Joined {
+        conn,
+        profile,
+        version: v,
+    }))
 }
 
 /// Percent-encodes everything but unreserved URL characters.

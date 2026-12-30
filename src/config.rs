@@ -51,8 +51,20 @@ online_mode = true
 compression_threshold = 256
 # A client must finish login and configuration within this time.
 timeout_ms = 30000
-# Shown to players once login and configuration are done (world loading is M3).
-disconnect_message = "&aLogin complete! &7World loading arrives in a later version."
+# Shown to players whose version can log in but not enter the world yet
+# (1.20.5 to 1.21.11): they are disconnected after configuration.
+disconnect_message = "&eThis server needs Minecraft 26.1 or newer to join the world."
+
+[world]
+# 26.1 to 26.3 clients join a flat world: bedrock, two dirt and a grass layer.
+# Chunks sent around the player, in each direction (2 to 32).
+view_distance = 6
+# survival, creative, adventure or spectator.
+game_mode = "creative"
+# Keep-Alive packets are sent this often; a client that does not answer within
+# keep_alive_timeout_ms is disconnected.
+keep_alive_interval_ms = 10000
+keep_alive_timeout_ms = 30000
 
 [update]
 # Look for a newer release on GitHub at startup and then every check_interval_hours
@@ -70,6 +82,8 @@ pub struct Config {
     pub network: Network,
     pub status: Status,
     pub login: Login,
+    #[serde(default)]
+    pub world: World,
     #[serde(default)]
     pub update: Update,
 }
@@ -129,6 +143,42 @@ fn default_session_server() -> String {
     "https://sessionserver.mojang.com".into()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GameMode {
+    Survival,
+    Creative,
+    Adventure,
+    Spectator,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct World {
+    pub view_distance: u8,
+    pub game_mode: GameMode,
+    pub keep_alive_interval_ms: u64,
+    pub keep_alive_timeout_ms: u64,
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self {
+            view_distance: 6,
+            game_mode: GameMode::Creative,
+            keep_alive_interval_ms: 10_000,
+            keep_alive_timeout_ms: 30_000,
+        }
+    }
+}
+
+impl World {
+    /// The view distance clamped to what the client accepts.
+    pub fn view_distance(&self) -> i32 {
+        self.view_distance.clamp(2, 32) as i32
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Update {
@@ -184,6 +234,21 @@ mod tests {
         assert!(cfg.update.check);
         assert!(cfg.login.online_mode);
         assert_eq!(cfg.login.compression_threshold, 256);
+        assert_eq!(cfg.world.view_distance(), 6);
+        assert_eq!(cfg.world.game_mode, GameMode::Creative);
+    }
+
+    #[test]
+    fn world_section_is_optional_and_clamped() {
+        let without = DEFAULT_CONFIG.replace("[world]", "[unused]");
+        let without: String =
+            without.split("[unused]").next().unwrap().to_owned() + "[update]\ncheck = false\n";
+        let cfg: Config = toml::from_str(&without).unwrap();
+        assert_eq!(cfg.world.view_distance(), 6);
+        let far: World = toml::from_str("view_distance = 200\ngame_mode = \"spectator\"").unwrap();
+        assert_eq!(far.view_distance(), 32);
+        assert_eq!(far.game_mode, GameMode::Spectator);
+        assert!(toml::from_str::<World>("game_mode = \"god\"").is_err());
     }
 
     #[test]

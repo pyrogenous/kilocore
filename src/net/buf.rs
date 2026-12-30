@@ -3,9 +3,11 @@
 use super::varint;
 use std::fmt;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum DecodeError {
     UnexpectedEof,
+    /// A fixed-layout packet with bytes left over.
+    TrailingBytes(usize),
     BadVarInt(varint::VarIntError),
     StringTooLong {
         max_chars: usize,
@@ -24,6 +26,9 @@ impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DecodeError::UnexpectedEof => f.write_str("unexpected end of packet"),
+            DecodeError::TrailingBytes(n) => {
+                write!(f, "{n} unexpected bytes at the end of the packet")
+            }
             DecodeError::BadVarInt(e) => write!(f, "{e}"),
             DecodeError::StringTooLong { max_chars, got } => {
                 write!(f, "string too long: {got} > {max_chars}")
@@ -108,6 +113,38 @@ impl<'a> Reader<'a> {
     pub fn i64(&mut self) -> Result<i64, DecodeError> {
         let b = self.take(8)?;
         Ok(i64::from_be_bytes(b.try_into().unwrap()))
+    }
+
+    /// The next `n` bytes, borrowed.
+    #[cfg(test)]
+    pub fn bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+        self.take(n)
+    }
+
+    #[cfg(test)]
+    pub fn i32(&mut self) -> Result<i32, DecodeError> {
+        let b = self.take(4)?;
+        Ok(i32::from_be_bytes(b.try_into().unwrap()))
+    }
+
+    #[cfg(test)]
+    pub fn i16(&mut self) -> Result<i16, DecodeError> {
+        let b = self.take(2)?;
+        Ok(i16::from_be_bytes([b[0], b[1]]))
+    }
+
+    pub fn u8(&mut self) -> Result<u8, DecodeError> {
+        Ok(self.take(1)?[0])
+    }
+
+    pub fn f32(&mut self) -> Result<f32, DecodeError> {
+        let b = self.take(4)?;
+        Ok(f32::from_be_bytes(b.try_into().unwrap()))
+    }
+
+    pub fn f64(&mut self) -> Result<f64, DecodeError> {
+        let b = self.take(8)?;
+        Ok(f64::from_be_bytes(b.try_into().unwrap()))
     }
 
     /// Protocol `String(max_chars)`: VarInt byte length + UTF-8. Borrowed, no allocation.
@@ -213,6 +250,27 @@ impl Body {
     pub fn uuid(&mut self, v: u128) -> &mut Self {
         self.buf.extend_from_slice(&v.to_be_bytes());
         self
+    }
+
+    pub fn u8(&mut self, v: u8) -> &mut Self {
+        self.buf.push(v);
+        self
+    }
+
+    pub fn i32(&mut self, v: i32) -> &mut Self {
+        self.bytes(&v.to_be_bytes())
+    }
+
+    pub fn i64(&mut self, v: i64) -> &mut Self {
+        self.bytes(&v.to_be_bytes())
+    }
+
+    pub fn f32(&mut self, v: f32) -> &mut Self {
+        self.bytes(&v.to_be_bytes())
+    }
+
+    pub fn f64(&mut self, v: f64) -> &mut Self {
+        self.bytes(&v.to_be_bytes())
     }
 
     pub fn bytes(&mut self, b: &[u8]) -> &mut Self {

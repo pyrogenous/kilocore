@@ -1,5 +1,6 @@
 /target
 /server.toml
-/bench/.venv
 /bench/reports
-__pycache__/
+/tools/target
+# The release tool stays local.
+/tools/release/

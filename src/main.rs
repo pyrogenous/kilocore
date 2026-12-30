@@ -2,6 +2,7 @@ mod config;
 mod http;
 mod login;
 mod net;
+mod play;
 mod server;
 mod status;
 mod text;
@@ -101,7 +102,10 @@ fn start(config_path: PathBuf, started: Instant) -> Result<(), Box<dyn std::erro
     let status = status::StatusCache::build(&cfg.status)?;
     let shared = Arc::new(server::Shared {
         status,
-        login: login::LoginSettings::new(&cfg.login),
+        login: login::LoginSettings::new(
+            &cfg.login,
+            play::PlaySettings::new(&cfg.world, cfg.status.max_players),
+        ),
         timeout: Duration::from_millis(cfg.network.handshake_timeout_ms),
     });
 

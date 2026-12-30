@@ -21,7 +21,7 @@ A Minecraft: Java Edition server written from scratch in Rust, built to use as l
 [Demo](https://github.com/user-attachments/assets/0a641750-d450-4724-9191-11c6fecc20be)
 
 > [!IMPORTANT]
-> Kilocore is at the second milestone (**M2**). It answers the server list ping and logs players in (online-mode authentication, encryption, compression, configuration), then disconnects them with a configurable message: there is no world to join until M3.
+> Kilocore is at the third milestone (**M3**). Players on Minecraft 26.1 to 26.3 can log in and walk around a flat world. They do not see each other yet, and nothing is saved: that is M4 and M5.
 
 ## Quick start
 
@@ -60,17 +60,19 @@ cd kilocore
 cargo run --release
 ```
 
-On Windows, `build.ps1` wraps the common builds:
+The developer tools in `tools/` wrap the common builds, benchmarks and data generation in a window, and every job is also a command:
 
-```powershell
-.\build.ps1            # release build, prints path and size
-.\build.ps1 -Check     # cargo fmt --check, clippy and tests first
-.\build.ps1 -Dev       # debug build
-.\build.ps1 -Package   # copy to dist/ as kilocore-<target>.exe with a .sha256
-.\build.ps1 -Run -- --version   # build, then run with the arguments after --
+```sh
+cd tools
+cargo run --release                         # open the window
+cargo run --release -- build                # release build, prints path and size
+cargo run --release -- build --check        # cargo fmt --check, clippy and tests first
+cargo run --release -- build --dev          # debug build
+cargo run --release -- build --package      # copy to dist/ as kilocore-<target> with a .sha256
+cargo run --release -- build --run -- --version   # build, then run with the arguments after --
 ```
 
-If a server started from `target/release` is still running, the script builds to `target/build` instead of failing on the locked file.
+If a server started from `target/release` is still running on Windows, the tool builds to `target/build` instead of failing on the locked file.
 
 ## Usage
 
@@ -106,7 +108,13 @@ icon = "server-icon.png"      # 64x64 PNG, relative to server.toml; missing = no
 online_mode = true            # verify accounts with Mojang; false = offline mode
 compression_threshold = 256   # zlib-compress packets of at least this many bytes; -1 = off
 timeout_ms = 30000            # login and configuration must finish within this
-disconnect_message = "&aLogin complete! &7World loading arrives in a later version."
+disconnect_message = "&eThis server needs Minecraft 26.1 or newer to join the world."  # for 1.20.5 to 1.21.11
+
+[world]
+view_distance = 6             # chunks sent around the player in each direction (2 to 32)
+game_mode = "creative"        # survival, creative, adventure or spectator
+keep_alive_interval_ms = 10000
+keep_alive_timeout_ms = 30000 # a client that does not answer within this is disconnected
 
 [update]
 check = true
@@ -135,7 +143,7 @@ For full control, `motd_json` takes a raw JSON text component and replaces `motd
 
 ### Login
 
-Clients from 1.20.5 (protocol 766) onward can log in; older ones get an "Outdated client" message. In online mode the server generates its RSA key on the first login (a few milliseconds), encrypts the connection with AES/CFB8 and checks the player with Mojang's session server, so only genuine accounts get in. Offline mode skips all of that and derives each player's UUID from their name, like vanilla. Either way, the client goes through the configuration phase and is then disconnected with `disconnect_message`, because world loading is M3.
+Clients from 1.20.5 (protocol 766) onward can log in; older ones get an "Outdated client" message. In online mode the server generates its RSA key on the first login (a few milliseconds), encrypts the connection with AES/CFB8 and checks the player with Mojang's session server, so only genuine accounts get in. Offline mode skips all of that and derives each player's UUID from their name, like vanilla. After the configuration phase, 26.1 to 26.3 clients (protocols 775 to 777) join a flat world; 1.20.5 to 1.21.11 clients are disconnected with `disconnect_message`. The world is one shared, precompressed chunk, so its memory use does not grow with the view distance.
 
 ## Updates
 
@@ -157,20 +165,22 @@ Measured with the included benchmark suite on Windows 11 (Intel hybrid CPU, serv
 | Metric | Result |
 |---|---|
 | Startup to first status response | ~22 ms (median) |
-| Memory (RSS) when idle | ~5.2 MiB |
+| Memory (RSS) when idle | ~6 MiB |
 | New connections, handshake + status + ping | ~3,500/s at 54% of one core |
 | Pings on kept-alive connections | ~50,000/s |
 
 Run the benchmarks yourself:
 
-```powershell
-.\bench.ps1          # full run: startup and 30 s load, PDF + JSON in bench/reports/
-.\bench.ps1 startup  # startup time and memory
-.\bench.ps1 load     # load test (--mode tcp|ping|persistent|compare)
-.\bench.ps1 ping     # ping a running server once
+```sh
+cd tools
+cargo run --release                    # window: pick Benchmark
+cargo run --release -- bench           # full run: startup and 30 s load, PDF + JSON in bench/reports/
+cargo run --release -- bench startup   # startup time and memory
+cargo run --release -- bench load      # load test (--mode tcp|ping|persistent|compare)
+cargo run --release -- ping            # ping a running server once
 ```
 
-The first run creates a Python virtual environment in `bench/.venv`. On hybrid CPUs the server is pinned to one performance core and the load generator to the other cores (`--server-cpus auto`), so results do not depend on where the OS schedules the process.
+On hybrid CPUs the server is pinned to one performance core and the load generator to the other cores (`--server-cpus auto`), so results do not depend on where the OS schedules the process.
 
 ## Milestones
 
@@ -178,8 +188,8 @@ The first run creates a Python virtual environment in `bench/.venv`. On hybrid C
 |---|---|---|---|
 | M1 | Server list ping | TCP accept, handshake decode, status response and ping/pong, legacy 0xFE ping, MOTD with colors and gradients, 64x64 server icon, benchmark suite with PDF reports, self-update | ✅ Done |
 | M2 | Login | Login start, online-mode authentication, encryption (AES/CFB8), compression, configuration phase | ✅ Done |
-| M3 | World | Registry data, finish configuration, join game, chunk generation and sending, player movement, keep-alive | ⏳ Next |
-| M4 | Many players | Player list, entity tracking, chat, broadcasts, scaling to many concurrent players at low CPU | 📋 Planned |
+| M3 | World | Registry data, finish configuration, join game, chunk generation and sending, player movement, keep-alive | ✅ Done |
+| M4 | Many players | Player list, entity tracking, chat, broadcasts, scaling to many concurrent players at low CPU | ⏳ Next |
 | M5 | Persistence | Saving and loading worlds and player data | 📋 Planned |
 
 ## Goals
@@ -193,14 +203,13 @@ The first run creates a Python virtual environment in `bench/.venv`. On hybrid C
 
 ## Releasing
 
-Versions follow [semver](https://semver.org/) and live in `Cargo.toml`. To publish one:
+Versions follow [semver](https://semver.org/) and live in `Cargo.toml`. To publish one, start the **Release** workflow from the Actions tab and pick patch, minor or major, or use the [GitHub CLI](https://cli.github.com/):
 
-```powershell
-.\release.ps1              # pick patch, minor or major from a menu
-.\release.ps1 -Bump minor  # or pass it directly
+```sh
+gh workflow run release.yml -f bump=minor
 ```
 
-The script needs the [GitHub CLI](https://cli.github.com/), logged in with permission to run workflows. It starts the **Release** workflow, which can also be started from the Actions tab. The workflow:
+The workflow:
 
 1. bumps the version, runs the tests, commits `Release vX.Y.Z` and pushes the `vX.Y.Z` tag;
 2. builds Windows x64, Linux x64 and arm64 (static, musl) and macOS arm64 and x64;

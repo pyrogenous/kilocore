@@ -51,11 +51,9 @@ pub async fn run(listener: TcpListener, shared: Arc<Shared>, max_connections: us
                     Ok(Err(e)) => return tracing::debug!("{peer}: {e}"),
                     Err(_) => return tracing::debug!("{peer}: timed out"),
                 };
-            let login = login::run(conn, peer, protocol, &shared.login);
-            match tokio::time::timeout(shared.login.timeout, login).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::debug!("{peer}: login: {e}"),
-                Err(_) => tracing::debug!("{peer}: login timed out"),
+            // Login and configuration have their own timeout inside; Play has none.
+            if let Err(e) = login::run(conn, peer, protocol, &shared.login).await {
+                tracing::debug!("{peer}: {e}");
             }
         });
     }
@@ -66,7 +64,7 @@ fn invalid(e: impl std::error::Error + Send + Sync + 'static) -> io::Error {
 }
 
 /// Handshake, then status (answered here) or login (returned to the caller, which
-/// runs it under the login timeout).
+/// runs login, configuration and play).
 async fn handle(
     stream: TcpStream,
     peer: SocketAddr,

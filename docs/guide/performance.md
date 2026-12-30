@@ -13,16 +13,16 @@ Measured with the benchmark suite in the repository, on Windows 11 with an Intel
 
 ## Running the benchmarks
 
-The suite is in `bench/` and needs Python 3. From the repository root:
+The suite is part of the developer tools in `tools/`, written in Rust. From the repository root:
 
-```powershell
-.\bench.ps1          # full run: startup and 30 s load, PDF + JSON in bench/reports/
-.\bench.ps1 startup  # startup time and memory
-.\bench.ps1 load     # load test (--mode tcp|ping|persistent|compare)
-.\bench.ps1 ping     # ping a running server once
+```sh
+cd tools
+cargo run --release                    # window: pick Benchmark
+cargo run --release -- bench           # full run: startup and 30 s load, PDF + JSON in bench/reports/
+cargo run --release -- bench startup   # startup time and memory
+cargo run --release -- bench load      # load test (--mode tcp|ping|persistent|compare)
+cargo run --release -- ping            # ping a running server once
 ```
-
-The first run creates a Python virtual environment in `bench/.venv`.
 
 ## Reading the numbers
 

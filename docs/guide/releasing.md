@@ -1,13 +1,12 @@
 # Releasing
 
-Versions follow [semver](https://semver.org/) and live in `Cargo.toml`. To publish one, from the repository root:
+Versions follow [semver](https://semver.org/) and live in `Cargo.toml`. To publish one, start the **Release** workflow from the Actions tab and pick patch, minor or major, or use the [GitHub CLI](https://cli.github.com/):
 
-```powershell
-.\release.ps1              # pick patch, minor or major from a menu
-.\release.ps1 -Bump minor  # or pass it directly
+```sh
+gh workflow run release.yml -f bump=minor
 ```
 
-The script needs the [GitHub CLI](https://cli.github.com/), logged in with permission to run workflows. It starts the **Release** workflow, which can also be started from the Actions tab. The workflow:
+The workflow:
 
 1. bumps the version, runs the tests, commits `Release vX.Y.Z` and pushes the `vX.Y.Z` tag;
 2. builds Windows x64, Linux x64 and ARM64 (static, musl) and macOS ARM64 and x64;

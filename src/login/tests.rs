@@ -3,20 +3,25 @@
 
 use super::*;
 use crate::net::login::clientbound as cb;
+use crate::net::{play as play_pkt, versions};
 use rsa::pkcs8::DecodePublicKey;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-const PROTOCOL: i32 = 769;
+/// 26.3, the newest layout: Session ID in Login Success and shifted config IDs.
+const PROTOCOL: i32 = 777;
 
 fn settings(online: bool, threshold: i32, session_server: &str) -> LoginSettings {
-    LoginSettings::new(&config::Login {
-        online_mode: online,
-        compression_threshold: threshold,
-        timeout_ms: 5000,
-        session_server: session_server.into(),
-        disconnect_message: "&aBye".into(),
-    })
+    LoginSettings::new(
+        &config::Login {
+            online_mode: online,
+            compression_threshold: threshold,
+            timeout_ms: 5000,
+            session_server: session_server.into(),
+            disconnect_message: "&aBye".into(),
+        },
+        crate::play::PlaySettings::for_tests(2, Duration::from_secs(10)),
+    )
 }
 
 /// Starts `run` on one accepted connection; returns the client side.
@@ -44,7 +49,9 @@ async fn send_login_start(c: &mut Conn, name: &str) {
 }
 
 /// Set Compression (if expected) and Login Success; returns the profile UUID and name.
-async fn finish_login(c: &mut Conn, threshold: Option<usize>) -> (u128, String) {
+/// Decodes Login Success field by field for `protocol` and fails on missing or
+/// leftover bytes, which is what makes a vanilla client reject the packet.
+async fn finish_login(c: &mut Conn, threshold: Option<usize>, protocol: i32) -> (u128, String) {
     if let Some(t) = threshold {
         let (id, data) = recv(c).await;
         assert_eq!(id, cb::SET_COMPRESSION);
@@ -56,11 +63,32 @@ async fn finish_login(c: &mut Conn, threshold: Option<usize>) -> (u128, String) 
     let mut r = Reader::new(&data);
     let uuid = r.uuid().unwrap();
     let name = r.string(16).unwrap().to_owned();
+    let properties = r.varint().unwrap();
+    assert!((0..=16).contains(&properties));
+    for _ in 0..properties {
+        r.string(64).unwrap();
+        r.string(32767).unwrap();
+        if r.bool().unwrap() {
+            r.string(1024).unwrap();
+        }
+    }
+    if matches!(protocol, 766 | 767) {
+        assert!(!r.bool().unwrap(), "strict error handling");
+    }
+    if protocol >= pkt::SESSION_ID_PROTOCOL {
+        r.uuid().unwrap();
+    }
+    assert_eq!(
+        r.remaining(),
+        0,
+        "Login Success for protocol {protocol} has leftover bytes"
+    );
     (uuid, name)
 }
 
-/// Login Acknowledged, then the configuration exchange up to the final Disconnect.
-async fn configure(c: &mut Conn) -> Vec<u8> {
+/// Login Acknowledged, then Configuration up to the client's Known Packs answer
+/// (`shares`: how many packs the client says it has).
+async fn configure_until_known_packs(c: &mut Conn, protocol: i32, shares: bool) {
     let mut b = Body::default();
     c.send(b.start(serverbound::LOGIN_ACKNOWLEDGED).as_bytes())
         .await
@@ -80,19 +108,40 @@ async fn configure(c: &mut Conn) -> Vec<u8> {
     let mut r = Reader::new(&data);
     assert_eq!(r.string(64).unwrap(), "minecraft:brand");
     assert_eq!(r.string(64).unwrap(), "kilocore");
-    assert_eq!(recv(c).await.0, cb::FEATURE_FLAGS);
+    assert_eq!(recv(c).await.0, cb::feature_flags(protocol));
     let (id, data) = recv(c).await;
-    assert_eq!(id, cb::SELECT_KNOWN_PACKS);
+    assert_eq!(id, cb::select_known_packs(protocol));
     let mut r = Reader::new(&data);
-    assert_eq!(r.varint().unwrap(), 1);
-    assert_eq!(r.string(64).unwrap(), "minecraft");
+    let names = pkt::version_names(protocol);
+    assert_eq!(r.varint().unwrap(), names.len() as i32);
+    let mut version = String::new();
+    for name in names {
+        assert_eq!(r.string(64).unwrap(), "minecraft");
+        assert_eq!(r.string(64).unwrap(), "core");
+        version = r.string(64).unwrap().to_owned();
+        assert_eq!(&version, name);
+    }
+    // Like a real client: confirm only its own (newest) version.
 
-    b.start(serverbound::KNOWN_PACKS)
-        .varint(1)
-        .string("minecraft")
-        .string("core")
-        .string("1.21.4");
+    b.start(serverbound::KNOWN_PACKS);
+    if shares {
+        b.varint(1)
+            .string("minecraft")
+            .string("core")
+            .string(&version);
+    } else {
+        b.varint(0);
+    }
     c.send(b.as_bytes()).await.unwrap();
+}
+
+/// Configuration ending in a Disconnect (no world for this client); returns the reason.
+async fn configure(c: &mut Conn, protocol: i32) -> Vec<u8> {
+    configure_until_known_packs(c, protocol, true).await;
+    expect_config_disconnect(c).await
+}
+
+async fn expect_config_disconnect(c: &mut Conn) -> Vec<u8> {
     let (id, reason) = recv(c).await;
     assert_eq!(id, cb::CONFIG_DISCONNECT);
     assert!(
@@ -102,27 +151,283 @@ async fn configure(c: &mut Conn) -> Vec<u8> {
     reason
 }
 
+/// What the client knows after joining: the version and the spawn teleport id.
+struct InWorld {
+    v: &'static versions::Version,
+    teleport_id: i32,
+    spawn: [f64; 3],
+}
+
+/// Configuration with registries, Finish Configuration, then the start of Play:
+/// Join Game, the spawn position, "waiting for chunks" and the first chunk batch.
+async fn join_world(c: &mut Conn, protocol: i32, view: i32) -> InWorld {
+    configure_until_known_packs(c, protocol, true).await;
+    let v = versions::get(protocol).unwrap();
+    let ids = v.data.ids;
+    for want in v.data.registries {
+        let (id, data) = recv(c).await;
+        assert_eq!(id, ids.cfg_registry_data);
+        let mut r = Reader::new(&data);
+        assert_eq!(r.string(256).unwrap(), want.id);
+        assert_eq!(r.varint().unwrap() as usize, want.entries.len());
+        for e in want.entries {
+            assert_eq!(r.string(256).unwrap(), *e);
+            assert!(!r.bool().unwrap(), "entries are sent without data");
+        }
+        assert_eq!(r.remaining(), 0);
+    }
+    let (id, data) = recv(c).await;
+    assert_eq!(id, ids.cfg_update_tags);
+    assert_eq!(data, v.data.tags, "tags for {}", v.data.name);
+    let (id, data) = recv(c).await;
+    assert_eq!(id, ids.cfg_finish);
+    assert!(data.is_empty());
+    let mut b = Body::default();
+    c.send(b.start(ids.cfg_sb_finish).as_bytes()).await.unwrap();
+
+    // Play.
+    let (id, data) = recv(c).await;
+    assert_eq!(id, ids.login);
+    let mut r = Reader::new(&data);
+    assert!(r.i32().unwrap() > 0, "entity id");
+    assert!(!r.bool().unwrap());
+    assert_eq!(r.varint().unwrap(), 1);
+    assert_eq!(r.string(256).unwrap(), "minecraft:overworld");
+    r.varint().unwrap();
+    assert_eq!(r.varint().unwrap(), view);
+
+    let (id, data) = recv(c).await;
+    assert_eq!(id, ids.player_position);
+    let mut r = Reader::new(&data);
+    let teleport_id = r.varint().unwrap();
+    let spawn = [r.f64().unwrap(), r.f64().unwrap(), r.f64().unwrap()];
+    assert_eq!(spawn, [0.5, -60.0, 0.5], "standing on the grass layer");
+
+    let (id, data) = recv(c).await;
+    assert_eq!(id, ids.game_event);
+    assert_eq!(data[0], play_pkt::EVENT_LEVEL_CHUNKS_LOAD_START);
+
+    let chunks = expect_chunks(c, v, (0, 0)).await;
+    assert_eq!(chunks.len() as i32, (2 * view + 1).pow(2));
+    assert_eq!(chunks[0], (0, 0), "the player's chunk comes first");
+    InWorld {
+        v,
+        teleport_id,
+        spawn,
+    }
+}
+
+/// Chunk center, forgets, then one batch; returns the chunks in the batch.
+async fn expect_chunks(c: &mut Conn, v: &versions::Version, center: (i32, i32)) -> Vec<(i32, i32)> {
+    let ids = v.data.ids;
+    let (id, data) = recv(c).await;
+    assert_eq!(id, ids.chunk_center);
+    let mut r = Reader::new(&data);
+    assert_eq!((r.varint().unwrap(), r.varint().unwrap()), center);
+    let mut id = recv(c).await;
+    while id.0 == ids.forget_chunk {
+        id = recv(c).await;
+    }
+    assert_eq!(id.0, ids.chunk_batch_start);
+    let mut got = Vec::new();
+    loop {
+        let (id, data) = recv(c).await;
+        if id == ids.chunk_batch_finished {
+            assert_eq!(Reader::new(&data).varint().unwrap() as usize, got.len());
+            return got;
+        }
+        assert_eq!(id, ids.chunk);
+        let mut r = Reader::new(&data);
+        got.push((r.i32().unwrap(), r.i32().unwrap()));
+        assert!(r.remaining() > 50_000, "full chunk with light");
+    }
+}
+
 #[tokio::test]
-async fn offline_login_with_compression_reaches_end_of_configuration() {
+async fn offline_login_with_compression_joins_the_world() {
     let (mut c, server) = start(settings(false, 64, ""), PROTOCOL).await;
     send_login_start(&mut c, "Steve").await;
-    let (uuid, name) = finish_login(&mut c, Some(64)).await;
+    let (uuid, name) = finish_login(&mut c, Some(64), PROTOCOL).await;
     assert_eq!(name, "Steve");
     assert_eq!(uuid, crypto::offline_uuid("Steve"));
-    let reason = configure(&mut c).await;
-    let mut expected = Vec::new();
-    nbt::write_text(&text::to_component("&aBye"), &mut expected);
-    assert_eq!(reason, expected);
+    join_world(&mut c, PROTOCOL, 2).await;
+    drop(c);
     server.await.unwrap().unwrap();
 }
 
 #[tokio::test]
-async fn offline_login_without_compression() {
+async fn offline_login_without_compression_joins_the_world() {
     let (mut c, server) = start(settings(false, -1, ""), PROTOCOL).await;
     send_login_start(&mut c, "Alex").await;
-    finish_login(&mut c, None).await;
-    configure(&mut c).await;
+    finish_login(&mut c, None, PROTOCOL).await;
+    join_world(&mut c, PROTOCOL, 2).await;
+    drop(c);
     server.await.unwrap().unwrap();
+}
+
+/// 1.20.5 to 1.21.11 log in and end at the configured Disconnect; 26.x join.
+#[tokio::test]
+async fn every_supported_protocol_logs_in() {
+    for protocol in [766, 767, 768, 774] {
+        let (mut c, server) = start(settings(false, 256, ""), protocol).await;
+        send_login_start(&mut c, "Steve").await;
+        finish_login(&mut c, Some(256), protocol).await;
+        let reason = configure(&mut c, protocol).await;
+        let mut expected = Vec::new();
+        nbt::write_text(&text::to_component("&aBye"), &mut expected);
+        assert_eq!(reason, expected);
+        drop(c); // lets the server's close() finish without waiting out its drain
+        server.await.unwrap().unwrap();
+    }
+    for protocol in [775, 776, 777] {
+        let (mut c, server) = start(settings(false, 256, ""), protocol).await;
+        send_login_start(&mut c, "Steve").await;
+        finish_login(&mut c, Some(256), protocol).await;
+        join_world(&mut c, protocol, 2).await;
+        drop(c);
+        server.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn client_without_the_vanilla_pack_is_disconnected() {
+    let (mut c, server) = start(settings(false, -1, ""), PROTOCOL).await;
+    send_login_start(&mut c, "Steve").await;
+    finish_login(&mut c, None, PROTOCOL).await;
+    configure_until_known_packs(&mut c, PROTOCOL, false).await;
+    expect_config_disconnect(&mut c).await;
+    drop(c);
+    server.await.unwrap().unwrap();
+}
+
+/// Logs in offline with `s` on 26.3 and joins the world.
+async fn joined(s: LoginSettings) -> (Conn, InWorld, tokio::task::JoinHandle<io::Result<()>>) {
+    let view = s.play.view_distance;
+    let (mut c, server) = start(s, PROTOCOL).await;
+    send_login_start(&mut c, "Steve").await;
+    finish_login(&mut c, Some(256), PROTOCOL).await;
+    let w = join_world(&mut c, PROTOCOL, view).await;
+    (c, w, server)
+}
+
+fn play_settings(keep_alive_ms: u64) -> LoginSettings {
+    let mut s = settings(false, 256, "");
+    s.play = crate::play::PlaySettings::for_tests(2, Duration::from_millis(keep_alive_ms));
+    s
+}
+
+async fn send_move(c: &mut Conn, w: &InWorld, x: f64, y: f64, z: f64) {
+    let mut b = Body::default();
+    b.start(w.v.data.ids.sb_move_pos).f64(x).f64(y).f64(z).u8(1);
+    c.send(b.as_bytes()).await.unwrap();
+}
+
+async fn accept_teleport(c: &mut Conn, w: &InWorld) {
+    let mut b = Body::default();
+    b.start(w.v.data.ids.sb_accept_teleport)
+        .varint(w.teleport_id);
+    if w.v.layout.teleport_ack_has_position {
+        b.f64(w.spawn[0])
+            .f64(w.spawn[1])
+            .f64(w.spawn[2])
+            .f32(0.0)
+            .f32(0.0);
+    }
+    c.send(b.as_bytes()).await.unwrap();
+}
+
+async fn expect_play_disconnect(c: &mut Conn, w: &InWorld, text_part: &str) {
+    let (id, reason) = recv(c).await;
+    assert_eq!(id, w.v.data.ids.disconnect);
+    assert!(
+        String::from_utf8_lossy(&reason).contains(text_part),
+        "{:?}",
+        String::from_utf8_lossy(&reason)
+    );
+    assert!(c.read_packet().await.unwrap().is_none());
+}
+
+/// Configuration, Finish Configuration, Join Game, chunks, then movement across a
+/// chunk border (new chunks streamed, old ones forgotten) and Keep-Alive.
+#[tokio::test]
+async fn play_streams_chunks_and_keeps_alive() {
+    let (mut c, w, server) = joined(play_settings(150)).await;
+    let ids = w.v.data.ids;
+
+    // Movement before the teleport is confirmed is ignored: no chunks follow.
+    send_move(&mut c, &w, 40.0, -60.0, 0.5).await;
+    accept_teleport(&mut c, &w).await;
+
+    // Into chunk (1, 0): one new column at x = 3, the column at x = -2 forgotten.
+    send_move(&mut c, &w, 17.0, -60.0, 0.5).await;
+    let (id, _) = recv(&mut c).await;
+    assert_eq!(id, ids.chunk_center);
+    let mut forgotten = Vec::new();
+    let (mut id, mut data) = recv(&mut c).await;
+    while id == ids.forget_chunk {
+        let pos = Reader::new(&data).i64().unwrap() as u64;
+        forgotten.push((pos as u32 as i32, (pos >> 32) as u32 as i32));
+        (id, data) = recv(&mut c).await;
+    }
+    forgotten.sort();
+    assert_eq!(forgotten, (-2..=2).map(|z| (-2, z)).collect::<Vec<_>>());
+    assert_eq!(id, ids.chunk_batch_start);
+    let mut new = Vec::new();
+    loop {
+        let (id, data) = recv(&mut c).await;
+        if id == ids.chunk_batch_finished {
+            break;
+        }
+        assert_eq!(id, ids.chunk);
+        let mut r = Reader::new(&data);
+        new.push((r.i32().unwrap(), r.i32().unwrap()));
+    }
+    new.sort();
+    assert_eq!(new, (-2..=2).map(|z| (3, z)).collect::<Vec<_>>());
+
+    // Keep-Alive: answer two in a row.
+    for _ in 0..2 {
+        let (id, data) = recv(&mut c).await;
+        assert_eq!(id, ids.keep_alive);
+        let challenge = Reader::new(&data).i64().unwrap();
+        let mut b = Body::default();
+        b.start(ids.sb_keep_alive).i64(challenge);
+        c.send(b.as_bytes()).await.unwrap();
+    }
+    drop(c);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn unanswered_or_wrong_keep_alive_disconnects() {
+    let (mut c, w, server) = joined(play_settings(50)).await;
+    assert_eq!(recv(&mut c).await.0, w.v.data.ids.keep_alive);
+    expect_play_disconnect(&mut c, &w, "Timed out").await;
+    server.await.unwrap().unwrap();
+
+    let (mut c, w, server) = joined(play_settings(50)).await;
+    assert_eq!(recv(&mut c).await.0, w.v.data.ids.keep_alive);
+    let mut b = Body::default();
+    b.start(w.v.data.ids.sb_keep_alive).i64(-5);
+    c.send(b.as_bytes()).await.unwrap();
+    expect_play_disconnect(&mut c, &w, "Timed out").await;
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn invalid_or_malformed_movement_never_panics() {
+    let (mut c, w, server) = joined(play_settings(10_000)).await;
+    accept_teleport(&mut c, &w).await;
+    send_move(&mut c, &w, f64::NAN, -60.0, 0.0).await;
+    expect_play_disconnect(&mut c, &w, "Invalid move").await;
+    server.await.unwrap().unwrap();
+
+    let (mut c, w, server) = joined(play_settings(10_000)).await;
+    accept_teleport(&mut c, &w).await;
+    let mut b = Body::default();
+    b.start(w.v.data.ids.sb_move_pos).f64(1.0); // truncated
+    c.send(b.as_bytes()).await.unwrap();
+    assert!(server.await.unwrap().is_err());
 }
 
 #[tokio::test]
@@ -223,7 +528,7 @@ async fn online_login_encrypts_and_verifies_with_session_server() {
     send_login_start(&mut c, "Notch").await;
     let hash = encrypt(&mut c, false).await;
 
-    let (uuid, name) = finish_login(&mut c, Some(256)).await;
+    let (uuid, name) = finish_login(&mut c, Some(256), PROTOCOL).await;
     assert_eq!(format!("{uuid:032x}"), id);
     assert_eq!(name, "Notch");
     let request = session.await.unwrap();
@@ -233,7 +538,8 @@ async fn online_login_encrypts_and_verifies_with_session_server() {
         )),
         "{request}"
     );
-    configure(&mut c).await;
+    join_world(&mut c, PROTOCOL, 2).await;
+    drop(c);
     server.await.unwrap().unwrap();
 }
 

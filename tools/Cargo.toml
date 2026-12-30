@@ -1,0 +1,17 @@
+# Developer tools for kilocore. Kept out of the server crate so its dependencies
+# (GUI, PDF, zip) never touch the server binary.
+[workspace]
+resolver = "3"
+members = ["kilotools", "bump"]
+# The release tool is local-only and not committed (see /.gitignore).
+exclude = ["release"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+publish = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
