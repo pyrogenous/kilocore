@@ -21,7 +21,7 @@ A Minecraft: Java Edition server written from scratch in Rust, built to use as l
 [Demo](https://github.com/user-attachments/assets/0a641750-d450-4724-9191-11c6fecc20be)
 
 > [!IMPORTANT]
-> Kilocore is at the third milestone (**M3**). Players on Minecraft 26.1 to 26.3 can log in and walk around a flat world. They do not see each other yet, and nothing is saved: that is M4 and M5.
+> Kilocore is at the fourth milestone (**M4**). Players on Minecraft 26.1 to 26.3 can log in, see each other, chat and walk around a flat world together. Nobody can build yet, and nothing is saved: saving is M5.
 
 ## Quick start
 
@@ -98,8 +98,7 @@ worker_threads = 1            # 1 = single-threaded (lowest overhead), 0 = one p
 [status]
 version_name = "kilocore 0.1"
 protocol = -1                 # -1 = echo the client's protocol, so every version sees the server as compatible
-max_players = 20
-online_players = 0
+max_players = 20              # players who can be in the world at once
 player_sample = []            # names shown when hovering the player count
 motd = ["KC Powered Minecraft Server"]
 icon = "server-icon.png"      # 64x64 PNG, relative to server.toml; missing = no icon
@@ -145,6 +144,12 @@ For full control, `motd_json` takes a raw JSON text component and replaces `motd
 
 Clients from 1.20.5 (protocol 766) onward can log in; older ones get an "Outdated client" message. In online mode the server generates its RSA key on the first login (a few milliseconds), encrypts the connection with AES/CFB8 and checks the player with Mojang's session server, so only genuine accounts get in. Offline mode skips all of that and derives each player's UUID from their name, like vanilla. After the configuration phase, 26.1 to 26.3 clients (protocols 775 to 777) join a flat world; 1.20.5 to 1.21.11 clients are disconnected with `disconnect_message`. The world is one shared, precompressed chunk, so its memory use does not grow with the view distance.
 
+### Players and chat
+
+Players on any mix of 26.1 to 26.3 see each other move, and the server list and the tab list show who is really online. When `max_players` are in, the next one is turned away. Chat is limited to 256 characters and, after a burst of 10, one message a second. The commands are `/help`, `/list` and `/ping`.
+
+Movement goes out 10 times a second, and each message is encoded once per game version and shared by everyone who receives it. Every player has a queue of at most 512 KiB: a client that stops reading is disconnected instead of filling the server's memory.
+
 ## Updates
 
 The server checks GitHub for a newer release at startup and then every 24 hours, on a background thread, and logs a line when one is out. It never installs anything by itself. To update, stop the server and run:
@@ -164,10 +169,21 @@ Measured with the included benchmark suite on Windows 11 (Intel hybrid CPU, serv
 
 | Metric | Result |
 |---|---|
-| Startup to first status response | ~22 ms (median) |
-| Memory (RSS) when idle | ~6 MiB |
-| New connections, handshake + status + ping | ~3,500/s at 54% of one core |
-| Pings on kept-alive connections | ~50,000/s |
+| Startup to first status response | ~29 ms (median) |
+| Memory (RSS) when idle | ~6.1 MiB |
+| New connections, handshake + status + ping | ~4,500/s at 74% of one core |
+
+With simulated players who all stand within sight of each other, move all the time and chat every 10 seconds (offline mode, no compression or encryption):
+
+| Players | CPU, one core | Peak memory (RSS) | Sent to players | Chat delay, median / p99 |
+|---|---|---|---|---|
+| 50 | 1.7% | 8.3 MiB | 37,000 packets/s | 0.7 / 2.7 ms |
+| 100 | 5.8% | 9.6 MiB | 149,000 packets/s | 1.5 / 6.5 ms |
+| 200 | 13% | 14.0 MiB | 601,000 packets/s | 3.7 / 9.3 ms |
+| 500 | 46% | 34.5 MiB | 3.8 million packets/s | 15 / 32 ms |
+| 1,000 | 95% | 102 MiB | 14.5 million packets/s | 60 / 115 ms |
+
+A crowd costs the square of its size, because everyone sees everyone: 1,000 players in one spot is where a single core ends.
 
 Run the benchmarks yourself:
 
@@ -177,6 +193,7 @@ cargo run --release                    # window: pick Benchmark
 cargo run --release -- bench           # full run: startup and 30 s load, PDF + JSON in bench/reports/
 cargo run --release -- bench startup   # startup time and memory
 cargo run --release -- bench load      # load test (--mode tcp|ping|persistent|compare)
+cargo run --release -- bench players --players 50,100,200   # simulated players who move and chat
 cargo run --release -- ping            # ping a running server once
 ```
 
@@ -189,8 +206,8 @@ On hybrid CPUs the server is pinned to one performance core and the load generat
 | M1 | Server list ping | TCP accept, handshake decode, status response and ping/pong, legacy 0xFE ping, MOTD with colors and gradients, 64x64 server icon, benchmark suite with PDF reports, self-update | ✅ Done |
 | M2 | Login | Login start, online-mode authentication, encryption (AES/CFB8), compression, configuration phase | ✅ Done |
 | M3 | World | Registry data, finish configuration, join game, chunk generation and sending, player movement, keep-alive | ✅ Done |
-| M4 | Many players | Player list, entity tracking, chat, broadcasts, scaling to many concurrent players at low CPU | ⏳ Next |
-| M5 | Persistence | Saving and loading worlds and player data | 📋 Planned |
+| M4 | Many players | Player list, entity tracking, chat, broadcasts, scaling to many concurrent players at low CPU | ✅ Done |
+| M5 | Persistence | Saving and loading worlds and player data | ⏳ Next |
 
 ## Goals
 

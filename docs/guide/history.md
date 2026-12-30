@@ -37,6 +37,17 @@ Released on 30 December 2026.
 - clear messages for players whose version is too old or not supported yet
 - the [developer tools](./tools): building, benchmarks and protocol data in one window
 
+## Playing together
+
+Finished on 30 December 2026, for the release after v0.2.0.
+
+- players see each other walk, turn and fly, on any mix of 26.1, 26.2 and 26.3
+- [chat and the first commands](./chat): `/help`, `/list` and `/ping`
+- a player list, and a player count in the server list, that show who is really there
+- `max_players` is now a real limit
+- players whose connection cannot keep up are disconnected, so they cannot slow down the rest
+- a [benchmark with simulated players](./performance#many-players) who move and chat
+
 ## A home on the web
 
 - [kilomc.org](https://kilomc.org/) shows what Kilocore is, how fast it starts and how it compares to other servers
@@ -45,4 +56,4 @@ Released on 30 December 2026.
 
 ## Next
 
-Seeing each other and chatting. Follow along in the [milestones](./milestones).
+Worlds and players that are saved. Follow along in the [milestones](./milestones).

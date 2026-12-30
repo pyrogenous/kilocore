@@ -82,7 +82,7 @@ async fn handle(
         tracing::debug!("{peer}: legacy ping");
         stream
             .get_mut()
-            .write_all(shared.status.legacy_response())
+            .write_all(&shared.status.legacy_response(shared.login.players.online()))
             .await?;
         stream.get_mut().shutdown().await?;
         return Ok(None);
@@ -129,7 +129,8 @@ async fn status(
         match id {
             packets::STATUS_ID if !sent_status => {
                 sent_status = true;
-                let pkt = shared.status.response_for(protocol);
+                let online = shared.login.players.online();
+                let pkt = shared.status.response_for(protocol, online);
                 stream.get_mut().write_all(&pkt).await?;
             }
             packets::PING_ID => {

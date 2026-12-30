@@ -49,6 +49,20 @@ pub struct Ids {
     pub sb_move_pos_rot: i32,
     pub sb_move_rot: i32,
     pub sb_move_status: i32,
+    pub player_info: i32,
+    pub player_info_remove: i32,
+    pub add_entity: i32,
+    pub remove_entities: i32,
+    pub entity_data: i32,
+    pub entity_move: i32,
+    pub entity_move_rot: i32,
+    pub entity_rot: i32,
+    pub entity_sync: i32,
+    pub rotate_head: i32,
+    pub commands: i32,
+    pub sb_chat: i32,
+    pub sb_command: i32,
+    pub sb_command_signed: i32,
 }
 
 /// Default block state IDs of the blocks the flat world uses.
@@ -84,6 +98,8 @@ pub struct Data {
     pub name: &'static str,
     pub ids: Ids,
     pub blocks: Blocks,
+    /// `minecraft:player` in the entity type registry.
+    pub player_entity: i32,
     pub registries: &'static [Registry],
 }
 
@@ -106,40 +122,61 @@ pub struct Layout {
     pub bitset_as_bytes: bool,
     /// 26.2+: Login (Play) has an "online mode" Bool before "enforces secure chat".
     pub login_has_online_mode: bool,
+    /// 26.3: entity movement packets put "on ground" (and, with a position, the
+    /// number of path steps) before the values instead of a Boolean at the end, and
+    /// Entity Position Sync has a path instead of a position and a velocity.
+    pub entity_path: bool,
 }
 
 #[derive(Debug)]
 pub struct Version {
+    index: usize,
     pub data: &'static Data,
     pub layout: Layout,
 }
 
-static VERSIONS: [Version; 3] = [
+/// How many protocols can enter the world.
+pub const COUNT: usize = 3;
+
+impl Version {
+    /// Position in the version table: below [`COUNT`], for per-protocol caches.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+}
+
+static VERSIONS: [Version; COUNT] = [
     Version {
+        index: 0,
         data: &v775::DATA,
         layout: Layout {
             game_mode_varint: false,
             teleport_ack_has_position: false,
             bitset_as_bytes: false,
             login_has_online_mode: false,
+            entity_path: false,
         },
     },
     Version {
+        index: 1,
         data: &v776::DATA,
         layout: Layout {
             game_mode_varint: false,
             teleport_ack_has_position: false,
             bitset_as_bytes: false,
             login_has_online_mode: true,
+            entity_path: false,
         },
     },
     Version {
+        index: 2,
         data: &v777::DATA,
         layout: Layout {
             game_mode_varint: true,
             teleport_ack_has_position: true,
             bitset_as_bytes: true,
             login_has_online_mode: true,
+            entity_path: true,
         },
     },
 ];
@@ -155,7 +192,8 @@ mod tests {
 
     #[test]
     fn tables_are_consistent() {
-        for v in &VERSIONS {
+        for (i, v) in VERSIONS.iter().enumerate() {
+            assert_eq!(v.index(), i);
             let d = v.data;
             assert_eq!(get(d.protocol).unwrap().data.protocol, d.protocol);
             for r in d.registries {

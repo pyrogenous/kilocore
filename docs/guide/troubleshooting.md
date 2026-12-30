@@ -46,9 +46,13 @@ Add an exception for `kilocore` in the antivirus, or turn off its HTTPS scanning
 
 If you see no such error, check that the server can reach `sessionserver.mojang.com` and `api.github.com`.
 
-## My blocks disappear, or I cannot see my friends
+## My blocks disappear
 
-Nothing is wrong. Building and seeing other players are not finished yet: see [what is missing](./what-is-kilocore#what-is-missing).
+Nothing is wrong. Building is not finished yet: see [what is missing](./what-is-kilocore#what-is-missing).
+
+## I cannot see my friend
+
+Hold <kbd>Tab</kbd>. If your friend is in the list, you are on the same server but too far apart: you see each other within the [view distance](./world#view-distance), 6 chunks (96 blocks) by default. Everyone starts at the center of the world, so joining again brings you together.
 
 ## Still stuck?
 

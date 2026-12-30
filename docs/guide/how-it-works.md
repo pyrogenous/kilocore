@@ -23,6 +23,15 @@ Our flat world is the same everywhere, so Kilocore builds one chunk, compresses 
 
 This will change when worlds can be edited and saved. The goal of staying small will not.
 
+## Many players, few messages
+
+When someone walks, everyone nearby has to know. With 100 people in one place that is 100 × 99 updates each time, so this is where a server gets slow if it is careless. Kilocore keeps it cheap in four ways:
+
+- **One place keeps track.** A single task knows who is online and who sees whom. The players' own tasks only leave their latest position for it, so nobody waits for anybody else.
+- **Ten times a second.** That is how often it looks at who moved, and it sends only the difference. The game fills in the steps between. With no players it sleeps.
+- **Written once.** A chat line or a movement is put into bytes once for each game version, and everyone gets that same piece of memory.
+- **No endless queues.** At most 512 KiB may wait for one player. Someone whose connection cannot keep up is disconnected, and the others never notice.
+
 ## Several versions of the game
 
 Every Minecraft release moves things around: message numbers, block numbers, small details in the format. Kilocore keeps a table for each version it supports, and one [tool](./tools#protocol-data) creates those tables from the game you have installed.
@@ -37,6 +46,7 @@ Every Minecraft release moves things around: message numbers, block numbers, sma
 
 - Before login, messages are limited to 1 KiB, and slow connections are cut off.
 - Impossible positions are rejected instead of trusted.
+- Chat has limits on length, characters and speed.
 - Updates are only installed if their checksum matches.
 
 ## Find your way in the code
@@ -48,7 +58,8 @@ Every Minecraft release moves things around: message numbers, block numbers, sma
 | `src/server.rs` | Accepting connections and the server list |
 | `src/status.rs`, `src/text.rs` | The prepared answer, colors and gradients |
 | `src/login.rs` | Login and account checks |
-| `src/play.rs` | Players in the world: movement and chunks |
+| `src/play.rs` | One player in the world: movement, chunks, chat limits and commands |
+| `src/players.rs` | All players together: who is online, who sees whom, and the queues |
 | `src/net/` | The protocol: messages, encryption, compression |
 | `src/net/versions/` | The generated tables for each game version |
 | `src/update.rs` | The updater |

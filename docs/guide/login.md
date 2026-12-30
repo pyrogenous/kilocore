@@ -33,6 +33,11 @@ In offline mode a player's ID is made from their name, the same way the official
 | Authentication servers are down. Please try again later, sorry! | The server could not reach Mojang. If it keeps happening, see [Troubleshooting](./troubleshooting#accounts). |
 | Invalid player name. | The name is longer than 16 characters or contains unusual ones. |
 | This server sends the world's data from the vanilla data pack, which your client did not confirm. Please use an unmodified client. | A mod changed the game's built-in data. Try without mods. |
+| The server is full! | `max_players` are already in the world. You can raise it in the [settings](./configuration#status). |
+| You logged in from another location | The same account joined again. The new connection stays, the old one ends. |
+| Your connection is too slow for this server | The player's game or connection could not keep up with what the server sent. |
+| Illegal characters in chat | A chat message contained characters the game never sends. |
+| Kicked for spamming | They kept sending messages [faster than allowed](./chat#limits). |
 | Timed out | The connection was lost, or the player's computer stopped answering. |
 | Invalid move player packet received | The game sent an impossible position. |
 

@@ -2,6 +2,7 @@
 //! IDs come from [`super::versions`]; layouts were read from the 26.x clients.
 
 use super::buf::{Body, DecodeError, Reader};
+use super::login::Profile;
 use super::versions::{Registry, Version};
 
 /// Game Event: "start waiting for level chunks", needed to leave the loading screen.
@@ -140,6 +141,184 @@ pub fn disconnect(b: &mut Body, v: &Version, reason_nbt: &[u8]) {
     b.start(v.data.ids.disconnect).bytes(reason_nbt);
 }
 
+/// Actions of Player Info Update: Add Player, Update Game Mode, Update Listed,
+/// Update Latency and Update Hat (show the skin's outer layer in the list).
+const INFO_ADD: u8 = 1 << 0 | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 7;
+const INFO_LATENCY: u8 = 1 << 4;
+
+/// Player Info Update that adds one player to the client's list, with their skin.
+pub fn player_info_add(b: &mut Body, v: &Version, p: &Profile, mode: GameMode, latency: i32) {
+    b.start(v.data.ids.player_info)
+        .u8(INFO_ADD)
+        .varint(1)
+        .uuid(p.uuid);
+    b.string(&p.name).varint(p.properties.len() as i32);
+    for prop in &p.properties {
+        b.string(&prop.name).string(&prop.value);
+        b.bool(prop.signature.is_some());
+        if let Some(s) = &prop.signature {
+            b.string(s);
+        }
+    }
+    b.varint(mode as i32)
+        .bool(true) // listed
+        .varint(latency)
+        .bool(true); // hat
+}
+
+/// Player Info Update with only the latency (ms) of the given players.
+pub fn player_info_latency(
+    b: &mut Body,
+    v: &Version,
+    players: impl ExactSizeIterator<Item = (u128, i32)>,
+) {
+    b.start(v.data.ids.player_info)
+        .u8(INFO_LATENCY)
+        .varint(players.len() as i32);
+    for (uuid, latency) in players {
+        b.uuid(uuid).varint(latency);
+    }
+}
+
+pub fn player_info_remove(b: &mut Body, v: &Version, uuid: u128) {
+    b.start(v.data.ids.player_info_remove).varint(1).uuid(uuid);
+}
+
+/// An angle in 1/256 turns.
+pub fn angle(degrees: f32) -> u8 {
+    (degrees * 256.0 / 360.0).floor() as i32 as u8
+}
+
+/// Positions of entities in 1/4096 block, the unit of relative movement packets.
+/// The client rounds the same way, so server and client never drift apart.
+pub type Fixed = [i64; 3];
+
+const FIXED_ONE: f64 = 4096.0;
+
+pub fn to_fixed(pos: [f64; 3]) -> Fixed {
+    pos.map(|c| (c * FIXED_ONE + 0.5).floor() as i64)
+}
+
+fn from_fixed(pos: Fixed) -> [f64; 3] {
+    pos.map(|c| c as f64 / FIXED_ONE)
+}
+
+/// Where other players see an entity: exactly what their clients were last told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pose {
+    pub pos: Fixed,
+    pub yaw: u8,
+    pub pitch: u8,
+    pub on_ground: bool,
+}
+
+/// Add Entity for a player: VarInt id, UUID, VarInt type, Double x/y/z, velocity
+/// (0: one zero byte), pitch, yaw and head yaw as angles, VarInt data.
+pub fn add_player(b: &mut Body, v: &Version, id: i32, uuid: u128, pose: &Pose) {
+    let [x, y, z] = from_fixed(pose.pos);
+    b.start(v.data.ids.add_entity)
+        .varint(id)
+        .uuid(uuid)
+        .varint(v.data.player_entity)
+        .f64(x)
+        .f64(y)
+        .f64(z)
+        .u8(0)
+        .u8(pose.pitch)
+        .u8(pose.yaw)
+        .u8(pose.yaw)
+        .varint(0);
+}
+
+/// Set Entity Data with every outer skin layer of a player shown (hidden by default):
+/// field 16, type 0 (Byte), then the end marker.
+pub fn show_skin_layers(b: &mut Body, v: &Version, id: i32) {
+    b.start(v.data.ids.entity_data)
+        .varint(id)
+        .bytes(&[16, 0, 0x7f, 0xff]);
+}
+
+pub fn remove_entity(b: &mut Body, v: &Version, id: i32) {
+    b.start(v.data.ids.remove_entities).varint(1).varint(id);
+}
+
+/// Head yaw; the body's yaw in movement packets does not turn the head.
+pub fn rotate_head(b: &mut Body, v: &Version, id: i32, yaw: u8) {
+    b.start(v.data.ids.rotate_head).varint(id).u8(yaw);
+}
+
+/// Moves an entity from the pose clients know to a new one, with the smallest packet
+/// that can: rotation only, relative position, both, or an absolute position when
+/// the step is over 8 blocks. The two must differ.
+pub fn move_entity(b: &mut Body, v: &Version, id: i32, from: &Pose, to: &Pose) {
+    let ids = &v.data.ids;
+    let path = v.layout.entity_path;
+    let delta = std::array::from_fn(|i| i16::try_from(to.pos[i].saturating_sub(from.pos[i])).ok());
+    let [Some(dx), Some(dy), Some(dz)] = delta else {
+        b.start(ids.entity_sync).varint(id);
+        if path {
+            b.varint(0); // a plain position, no path steps
+        }
+        for c in from_fixed(to.pos) {
+            b.f64(c);
+        }
+        if !path {
+            b.f64(0.0).f64(0.0).f64(0.0); // velocity
+        }
+        let degrees = |a: u8| a as i8 as f32 * 360.0 / 256.0;
+        b.f32(degrees(to.yaw))
+            .f32(degrees(to.pitch))
+            .bool(to.on_ground);
+        return;
+    };
+    let moved = [dx, dy, dz] != [0, 0, 0];
+    let turned = (from.yaw, from.pitch) != (to.yaw, to.pitch);
+    let packet = match (moved, turned) {
+        (true, true) => ids.entity_move_rot,
+        (true, false) => ids.entity_move,
+        (false, _) => ids.entity_rot,
+    };
+    b.start(packet).varint(id);
+    if path {
+        b.bool(to.on_ground); // bit 0; the bits above count path steps: none
+    }
+    if moved {
+        for d in [dx, dy, dz] {
+            b.bytes(&d.to_be_bytes());
+        }
+    }
+    if turned || !moved {
+        b.u8(to.yaw).u8(to.pitch);
+    }
+    if !path {
+        b.bool(to.on_ground);
+    }
+}
+
+/// A chat line from the server, a text component in network NBT. Player chat is sent
+/// this way too: it needs no signature and no chat type, so every client accepts it.
+pub fn system_chat(b: &mut Body, v: &Version, text_nbt: &[u8]) {
+    b.start(v.data.ids.system_chat).bytes(text_nbt).bool(false); // not the action bar
+}
+
+/// The command tree for completion: a root whose children are plain words.
+pub fn commands(b: &mut Body, v: &Version, names: &[&str]) {
+    b.start(v.data.ids.commands)
+        .varint(names.len() as i32 + 1)
+        .u8(0) // root
+        .varint(names.len() as i32);
+    for child in 1..=names.len() {
+        b.varint(child as i32);
+    }
+    for name in names {
+        b.u8(0x01 | 0x04).varint(0).string(name); // literal, executable, no children
+    }
+    b.varint(0); // index of the root
+}
+
+/// Longest chat message, in UTF-16 units.
+const MAX_CHAT: usize = 256;
+
 /// A movement packet from the client. Positions are the player's feet.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Move {
@@ -149,11 +328,14 @@ pub struct Move {
 }
 
 /// Serverbound Play packets the server acts on.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Serverbound {
     AcceptTeleport(i32),
     KeepAlive(i64),
     Move(Move),
+    Chat(String),
+    /// A command, without the slash.
+    Command(String),
     /// Anything else: not needed by this server.
     Other(i32),
 }
@@ -242,6 +424,12 @@ pub fn decode(v: &Version, id: i32, mut r: Reader<'_>) -> Result<Serverbound, Mo
             rot: None,
             on_ground: flags(&mut r)?,
         })
+    } else if id == ids.sb_chat {
+        // Timestamp, salt, signature and acknowledged messages follow. They only
+        // matter to servers that forward signed chat.
+        return Ok(Serverbound::Chat(r.string(MAX_CHAT)?.to_owned()));
+    } else if id == ids.sb_command || id == ids.sb_command_signed {
+        return Ok(Serverbound::Command(r.string(MAX_CHAT)?.to_owned()));
     } else {
         return Ok(Serverbound::Other(id));
     };
@@ -371,6 +559,153 @@ mod tests {
         );
         keep_alive(&mut b, v, 1);
         assert_eq!(b.as_bytes(), &[0x2D, 0, 0, 0, 0, 0, 0, 0, 1]);
+    }
+
+    fn pose(pos: [f64; 3], yaw: f32, pitch: f32, on_ground: bool) -> Pose {
+        Pose {
+            pos: to_fixed(pos),
+            yaw: angle(yaw),
+            pitch: angle(pitch),
+            on_ground,
+        }
+    }
+
+    /// The expected bytes were written by each vanilla client's own packet codecs.
+    #[test]
+    fn multiplayer_packets_match_the_vanilla_codecs() {
+        const UUID: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
+        let profile = Profile {
+            uuid: UUID,
+            name: "Steve".into(),
+            properties: Vec::new(),
+        };
+        let at = pose([0.5, -60.0, 2.25], 90.0, 10.0, true);
+        let mut near = Pose {
+            pos: [at.pos[0] + 4096, at.pos[1] - 2, at.pos[2] + 300],
+            ..at
+        };
+        for (p, entity, moved, moved_rot, rot, sync) in [
+            (775, "9b01", OLD_MOVE, OLD_MOVE_ROT, OLD_ROT, OLD_SYNC),
+            (776, "9c01", OLD_MOVE, OLD_MOVE_ROT, OLD_ROT, OLD_SYNC),
+            (777, "9f01", NEW_MOVE, NEW_MOVE_ROT, NEW_ROT, NEW_SYNC),
+        ] {
+            let v = versions::get(p).unwrap();
+            let mut b = Body::default();
+            let check = |b: &Body, id: i32, want: &str| {
+                assert_eq!(b.as_bytes()[0] as i32, id, "protocol {p}");
+                assert_eq!(crate::net::hex(&b.as_bytes()[1..]), want, "protocol {p}");
+            };
+            let ids = v.data.ids;
+            add_player(&mut b, v, 300, UUID, &at);
+            check(
+                &b,
+                ids.add_entity,
+                &format!(
+                    "ac020123456789abcdef0011223344556677{entity}\
+                     3fe0000000000000c04e000000000000400200000000000000074040\
+                     00"
+                ),
+            );
+            system_chat(&mut b, v, &[8, 0, 2, b'H', b'i']);
+            check(&b, ids.system_chat, "080002486900");
+            player_info_add(&mut b, v, &profile, GameMode::Creative, 25);
+            check(
+                &b,
+                ids.player_info,
+                "9d010123456789abcdef00112233445566770553746576650001011901",
+            );
+            player_info_latency(&mut b, v, [(UUID, 25)].into_iter());
+            check(
+                &b,
+                ids.player_info,
+                "10010123456789abcdef001122334455667719",
+            );
+            player_info_remove(&mut b, v, UUID);
+            check(
+                &b,
+                ids.player_info_remove,
+                "010123456789abcdef0011223344556677",
+            );
+            remove_entity(&mut b, v, 300);
+            check(&b, ids.remove_entities, "01ac02");
+            rotate_head(&mut b, v, 300, 64);
+            check(&b, ids.rotate_head, "ac0240");
+
+            (near.yaw, near.pitch) = (at.yaw, at.pitch);
+            move_entity(&mut b, v, 300, &at, &near);
+            check(&b, ids.entity_move, moved);
+            near.pitch = -5i8 as u8;
+            let still = Pose { yaw: 1, ..at };
+            move_entity(&mut b, v, 300, &Pose { yaw: 1, ..still }, &near);
+            check(&b, ids.entity_move_rot, moved_rot);
+            let turned = Pose {
+                pitch: near.pitch,
+                ..at
+            };
+            move_entity(&mut b, v, 300, &at, &turned);
+            check(&b, ids.entity_rot, rot);
+            let far = pose([100.0, -60.0, 0.0], 0.0, 0.0, true);
+            // The client's sample has 90 and 10 degrees; 10 is not a whole angle step.
+            let target = Pose { pitch: 0, ..at };
+            move_entity(&mut b, v, 300, &far, &target);
+            check(&b, ids.entity_sync, sync);
+        }
+    }
+
+    const OLD_MOVE: &str = "ac021000fffe012c01";
+    const OLD_MOVE_ROT: &str = "ac021000fffe012c40fb01";
+    const OLD_ROT: &str = "ac0240fb01";
+    const OLD_SYNC: &str = "ac023fe0000000000000c04e0000000000004002000000000000\
+        00000000000000000000000000000000000000000000000042b400000000000001";
+    const NEW_MOVE: &str = "ac02011000fffe012c";
+    const NEW_MOVE_ROT: &str = "ac02011000fffe012c40fb";
+    const NEW_ROT: &str = "ac020140fb";
+    const NEW_SYNC: &str = "ac02003fe0000000000000c04e0000000000004002000000000000\
+        42b400000000000001";
+
+    #[test]
+    fn small_steps_never_drift() {
+        // A client that adds up the relative moves ends where the server says.
+        let (mut known, mut client) = (to_fixed([0.5, -60.0, 0.5]), to_fixed([0.5, -60.0, 0.5]));
+        let mut x = 0.5;
+        for _ in 0..10_000 {
+            x += 0.000_123_4;
+            let now = to_fixed([x, -60.0, 0.5]);
+            client[0] += (now[0] - known[0]) as i16 as i64;
+            known = now;
+        }
+        assert_eq!(client, to_fixed([x, -60.0, 0.5]));
+        assert_eq!(to_fixed([-0.5, 0.0, 1.0]), [-2048, 0, 4096]);
+        assert_eq!((angle(-180.0), angle(90.0), angle(-1.0)), (128, 64, 255));
+    }
+
+    #[test]
+    fn decodes_chat_and_commands() {
+        // Written by the vanilla codecs: message, timestamp, salt, no signature, seen.
+        for p in [775, 776, 777] {
+            let v = versions::get(p).unwrap();
+            let ids = v.data.ids;
+            let mut chat = vec![5];
+            chat.extend_from_slice(b"hello");
+            chat.extend_from_slice(&[0, 0, 0, 0, 0, 0, 3, 0xe8, 0, 0, 0, 0, 0, 0, 0, 0x2a]);
+            chat.extend_from_slice(&[0, 3, 0, 0, 0, 7]);
+            assert_eq!(
+                decode(v, ids.sb_chat, Reader::new(&chat)),
+                Ok(Serverbound::Chat("hello".into()))
+            );
+            for id in [ids.sb_command, ids.sb_command_signed] {
+                assert_eq!(
+                    decode(v, id, Reader::new(b"\x04list")),
+                    Ok(Serverbound::Command("list".into()))
+                );
+            }
+            let long = body(|b| {
+                b.string(&"a".repeat(MAX_CHAT + 1));
+            });
+            assert!(decode(v, ids.sb_chat, Reader::new(&long)).is_err());
+            assert!(decode(v, ids.sb_chat, Reader::new(&[2, 0xff, 0xfe])).is_err());
+            assert!(decode(v, ids.sb_chat, Reader::new(&[9, b'a'])).is_err());
+        }
     }
 
     fn body(f: impl FnOnce(&mut Body)) -> Vec<u8> {

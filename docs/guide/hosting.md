@@ -74,6 +74,7 @@ The server prints one line for everything worth knowing:
 INFO kilocore v0.2.0 listening on 127.0.0.1:25565 (offline mode, icon: yes) - ready in 1.8 ms
 INFO Steve (5627dd98-e6be-3c21-b8a8-e92344183641) logged in from 127.0.0.1:56721 (offline, 26.2 / protocol 776)
 INFO Steve joined the world from 127.0.0.1:56721 (26.2 / protocol 776, 169 chunks in 116.5647ms)
+INFO <Steve> hello everyone
 INFO Steve left the world at 0.5 -60.0 0.5
 ```
 
@@ -91,4 +92,4 @@ KILOCORE_LOG=debug ./kilocore
 
 :::
 
-The log contains players' IP addresses. Remove them before you share it.
+The log contains players' IP addresses and what they write in chat. Remove them before you share it.

@@ -8,6 +8,8 @@ use rsa::pkcs8::DecodePublicKey;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+mod multiplayer;
+
 /// 26.3, the newest layout: Session ID in Login Success and shifted config IDs.
 const PROTOCOL: i32 = 777;
 
@@ -196,6 +198,7 @@ async fn join_world(c: &mut Conn, protocol: i32, view: i32) -> InWorld {
     r.varint().unwrap();
     assert_eq!(r.varint().unwrap(), view);
 
+    assert_eq!(recv(c).await.0, ids.commands);
     let (id, data) = recv(c).await;
     assert_eq!(id, ids.player_position);
     let mut r = Reader::new(&data);

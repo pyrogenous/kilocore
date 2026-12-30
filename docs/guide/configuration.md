@@ -21,7 +21,7 @@ Rename or delete `server.toml` and start the server. You get a fresh one with th
 ```toml
 [status]
 motd = ["Welcome!"]     # the message in the server list
-max_players = 20        # the number shown in the server list
+max_players = 20        # how many can play at once
 
 [world]
 game_mode = "creative"  # survival, creative, adventure or spectator
@@ -48,11 +48,14 @@ What people see in the server list before they join.
 | `motd` | `["KC Powered Minecraft Server"]` | One or two lines of text. See [MOTD and icon](./motd). |
 | `motd_json` | not set | A raw JSON text component that replaces `motd`. |
 | `icon` | `"server-icon.png"` | A 64×64 PNG, looked up next to `server.toml`. |
-| `max_players` | `20` | The maximum shown in the list. It is only a number for now and turns nobody away. |
-| `online_players` | `0` | The player count shown in the list. It is fixed and does not follow who is online yet. |
+| `max_players` | `20` | How many players can be in the world at once. The next one reads "The server is full!". The list shows this number next to how many are really online. |
 | `player_sample` | `[]` | Names shown when you hover over the player count. |
 | `version_name` | `"kilocore 0.1"` | Shown when a player's version does not match. |
 | `protocol` | `-1` | The version the server claims to be. `-1` tells every player that theirs is fine. |
+
+::: info Coming from 0.2 or older?
+`max_players` used to be only a number and now is a real limit, so check that yours is high enough. `online_players` is no longer used, because the list shows the real count. You can delete that line; the server ignores it.
+:::
 
 ## `[login]` {#login}
 

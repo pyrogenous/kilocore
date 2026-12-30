@@ -19,17 +19,17 @@ The idea is simple: a Minecraft server should not need gigabytes of memory to si
 
 - Your server shows up in the multiplayer list, with a colorful message and an icon.
 - Players log in with their real Minecraft account, over an encrypted connection.
-- They join a flat world and can walk and fly around in it.
+- They join a flat world, see each other, and can walk and fly around in it.
+- They can [chat](./chat), and the player list shows who is online.
 - The server tells you when a new version is out, and can update itself.
 
 ## What is missing
 
 Kilocore is young, and it is better you hear this now than after inviting your friends:
 
-- **Players cannot see each other yet**, and there is no chat. This is what we are working on next.
-- **Nothing is saved.** Everyone starts at the same spot each time they join.
+- **Nothing is saved.** Everyone starts at the same spot each time they join. This is what we are working on next.
 - **You cannot build.** The server ignores broken and placed blocks.
-- There are no mobs, commands, plugins or generated terrain.
+- There are no mobs, plugins or generated terrain, and no commands for administrators.
 
 The [milestones](./milestones) show what comes next.
 
@@ -43,7 +43,7 @@ The [milestones](./milestones) show what comes next.
 
 | Your Minecraft version | What happens |
 |---|---|
-| 26.1 to 26.3 | You can join and walk around. |
+| 26.1 to 26.3 | You can join and play together, even with friends on another of these versions. |
 | 1.20.5 to 1.21.11 | You can log in, then the server says goodbye with a message. |
 | Older than 1.20.5 | You see the server in the list, but cannot log in. |
 | Newer than 26.3 | You see the server in the list, but cannot join until we add that version. |

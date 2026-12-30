@@ -27,13 +27,15 @@ worker_threads = {workers}
 [status]
 version_name = "kilocore-bench"
 protocol = -1
-max_players = 100
+max_players = 100000
+# Not used since 0.3, but required by the releases before it.
 online_players = 0
 player_sample = []
 motd = ["<gradient:#00c6ff:#0072ff>KC Powered Minecraft Server</gradient>", "&7benchmark run"]
 icon = "server-icon.png"
 
 [login]
+online_mode = false
 disconnect_message = "&cbench"
 
 [update]

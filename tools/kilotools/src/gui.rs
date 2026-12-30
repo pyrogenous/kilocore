@@ -70,6 +70,7 @@ struct App {
     bench_binary: String,
     bench_cmd: String,
     bench_cwd: String,
+    bench_players: String,
     ping_host: String,
     ping_port: u16,
     minecraft_dir: String,
@@ -92,6 +93,7 @@ impl App {
             bench_binary: String::new(),
             bench_cmd: String::new(),
             bench_cwd: String::new(),
+            bench_players: "50,100,200".into(),
             ping_host: "127.0.0.1".into(),
             ping_port: 25565,
             minecraft_dir: minecraft.to_string_lossy().into_owned(),
@@ -240,6 +242,7 @@ impl App {
                 (What::All, "Startup and load"),
                 (What::Startup, "Startup only"),
                 (What::Load, "Load only"),
+                (What::Players, "Players"),
             ] {
                 ui.selectable_value(&mut o.what, what, label);
             }
@@ -249,7 +252,7 @@ impl App {
             .num_columns(4)
             .spacing([14.0, 6.0])
             .show(ui, |ui| {
-                if o.what != What::Load {
+                if matches!(o.what, What::All | What::Startup) {
                     ui.label("Cold starts");
                     ui.add(egui::DragValue::new(&mut o.runs).range(1..=1000));
                     ui.label("Settle time");
@@ -261,7 +264,27 @@ impl App {
                     );
                     ui.end_row();
                 }
-                if o.what != What::Startup {
+                if o.what == What::Players {
+                    ui.label("Players");
+                    field(ui, &mut self.bench_players, "50,100,200");
+                    ui.label("Time for each");
+                    ui.add(
+                        egui::DragValue::new(&mut o.duration)
+                            .range(1.0..=3600.0)
+                            .suffix(" s"),
+                    );
+                    ui.end_row();
+                    ui.label("Chat every");
+                    ui.add(
+                        egui::DragValue::new(&mut o.chat_interval)
+                            .range(0.1..=3600.0)
+                            .suffix(" s"),
+                    );
+                    ui.label("Stalled clients");
+                    ui.add(egui::DragValue::new(&mut o.stalled).range(0..=1000));
+                    ui.end_row();
+                }
+                if matches!(o.what, What::All | What::Load) {
                     ui.label("Request");
                     egui::ComboBox::from_id_salt("mode")
                         .selected_text(o.mode.name())
@@ -339,6 +362,14 @@ impl App {
             let mut o = self.bench.clone();
             o.binary = optional(&self.bench_binary).map(Into::into);
             o.cmd = optional(&self.bench_cmd);
+            let counts: Vec<usize> = self
+                .bench_players
+                .split(',')
+                .filter_map(|n| n.trim().parse().ok())
+                .collect();
+            if !counts.is_empty() {
+                o.players = counts;
+            }
             o.cwd = optional(&self.bench_cwd).map(Into::into);
             let root = self.root.clone();
             self.start(ui.ctx(), "Benchmark", move |ctx| {

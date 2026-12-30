@@ -22,8 +22,9 @@ version_name = "kilocore 0.1"
 # Protocol number to advertise. -1 echoes the client's own protocol, so every
 # client sees the server as compatible.
 protocol = -1
+# Players who can be in the world at once; the next one is turned away.
+# The list shows this number and how many are really online.
 max_players = 20
-online_players = 0
 # Names shown when hovering the player count. Empty = no hover list.
 player_sample = []
 
@@ -103,7 +104,8 @@ pub struct Status {
     pub version_name: String,
     pub protocol: i32,
     pub max_players: i32,
-    pub online_players: i32,
+    /// Until 0.2 the number of players to pretend; the real count replaced it.
+    pub online_players: Option<i32>,
     #[serde(default)]
     pub player_sample: Vec<String>,
     #[serde(default)]
@@ -212,6 +214,9 @@ impl Config {
         };
         let mut cfg: Config =
             toml::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if cfg.status.online_players.is_some() {
+            tracing::info!("online_players is no longer used: the list shows the real count");
+        }
         if let Some(icon) = &cfg.status.icon
             && icon.is_relative()
         {
@@ -236,6 +241,10 @@ mod tests {
         assert_eq!(cfg.login.compression_threshold, 256);
         assert_eq!(cfg.world.view_distance(), 6);
         assert_eq!(cfg.world.game_mode, GameMode::Creative);
+        assert_eq!(
+            (cfg.status.max_players, cfg.status.online_players),
+            (20, None)
+        );
     }
 
     #[test]

@@ -33,11 +33,11 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
-fn bad(what: impl Into<String>) -> Error {
+pub fn bad(what: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidData, what.into())
 }
 
-fn varint(v: i32, out: &mut Vec<u8>) {
+pub fn varint(v: i32, out: &mut Vec<u8>) {
     let mut v = v as u32;
     while v > 0x7f {
         out.push(v as u8 | 0x80);
@@ -47,7 +47,7 @@ fn varint(v: i32, out: &mut Vec<u8>) {
 }
 
 /// Value and length; `None` while incomplete.
-fn read_varint(buf: &[u8]) -> Result<Option<(i32, usize)>> {
+pub fn read_varint(buf: &[u8]) -> Result<Option<(i32, usize)>> {
     let mut v = 0u32;
     for (i, &b) in buf.iter().take(5).enumerate() {
         v |= ((b & 0x7f) as u32) << (7 * i);
@@ -61,7 +61,7 @@ fn read_varint(buf: &[u8]) -> Result<Option<(i32, usize)>> {
     Ok(None)
 }
 
-fn frame(body: &[u8], out: &mut Vec<u8>) {
+pub fn frame(body: &[u8], out: &mut Vec<u8>) {
     varint(body.len() as i32, out);
     out.extend_from_slice(body);
 }

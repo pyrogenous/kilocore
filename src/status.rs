@@ -56,16 +56,18 @@ pub fn load_icon(path: &Path) -> Result<Option<String>, IconError> {
     Ok(Some(format!("data:image/png;base64,{b64}")))
 }
 
-/// Precomputed status response.
+/// Precomputed status response: the JSON around the two numbers that vary.
 pub struct StatusCache {
     /// `{"version":{"name":"...","protocol":`
     prefix: String,
-    /// `},"players":...,"description":...}`
+    /// `},"players":{"max":...,"online":`
+    middle: String,
+    /// `,...},"description":...}`
     suffix: String,
-    /// Full packet when the protocol number is fixed (config protocol >= 0).
-    fixed_packet: Option<Vec<u8>>,
-    /// Legacy (pre-1.7) ping reply, already framed.
-    legacy_packet: Vec<u8>,
+    /// The advertised protocol, or `None` to echo the client's.
+    protocol: Option<i32>,
+    /// Version name, MOTD without formatting and maximum, for pre-1.7 pings.
+    legacy: (String, String, i32),
     pub has_icon: bool,
 }
 
@@ -91,83 +93,60 @@ impl StatusCache {
             .iter()
             .map(|name| json!({ "name": name, "id": "00000000-0000-0000-0000-000000000000" }))
             .collect();
-        let mut players = Map::new();
-        players.insert("max".into(), json!(cfg.max_players));
-        players.insert("online".into(), json!(cfg.online_players));
-        if !sample.is_empty() {
-            players.insert("sample".into(), Value::Array(sample));
-        }
+        let sample = if sample.is_empty() {
+            String::new()
+        } else {
+            format!(r#","sample":{}"#, serde_json::to_string(&sample)?)
+        };
 
         let mut rest = Map::new();
-        rest.insert("players".into(), Value::Object(players));
         rest.insert("description".into(), description);
-        if let Some(icon) = &icon {
-            rest.insert("favicon".into(), Value::String(icon.clone()));
+        let has_icon = icon.is_some();
+        if let Some(icon) = icon {
+            rest.insert("favicon".into(), Value::String(icon));
         }
         rest.insert("enforcesSecureChat".into(), Value::Bool(false));
+        let rest = serde_json::to_string(&Value::Object(rest))?;
+        let name = serde_json::to_string(&cfg.version_name)?;
 
-        let rest_json = serde_json::to_string(&Value::Object(rest))?;
-        let name_json = serde_json::to_string(&cfg.version_name)?;
-        let prefix = format!(r#"{{"version":{{"name":{name_json},"protocol":"#);
-        // rest_json is "{...}": drop its opening brace and join with a comma.
-        let suffix = format!("}},{}", &rest_json[1..]);
-
-        let mut cache = Self {
-            prefix,
-            suffix,
-            fixed_packet: None,
-            legacy_packet: Vec::new(),
-            has_icon: icon.is_some(),
-        };
-        if cfg.protocol >= 0 {
-            cache.fixed_packet = Some(cache.render(cfg.protocol));
-        }
         let motd_plain = match &cfg.motd_json {
             Some(_) => String::from("kilocore"),
             None => text::plain(&cfg.motd.join(" ")),
         };
-        cache.legacy_packet = legacy_kick(
-            127,
-            &cfg.version_name,
-            &motd_plain,
-            cfg.online_players,
-            cfg.max_players,
-        );
-        Ok(cache)
-    }
-
-    fn render(&self, protocol: i32) -> Vec<u8> {
-        let digits = protocol.to_string();
-        let len = self.prefix.len() + digits.len() + self.suffix.len();
-        let mut w = PacketWriter::new(packets::STATUS_ID, len + varint::MAX_VARINT_LEN);
-        w.varint(len as i32)
-            .bytes(self.prefix.as_bytes())
-            .bytes(digits.as_bytes())
-            .bytes(self.suffix.as_bytes());
-        w.finish()
+        Ok(Self {
+            prefix: format!(r#"{{"version":{{"name":{name},"protocol":"#),
+            middle: format!(r#"}},"players":{{"max":{},"online":"#, cfg.max_players),
+            // `rest` is "{...}": drop its opening brace and join with a comma.
+            suffix: format!("{sample}}},{}", &rest[1..]),
+            protocol: (cfg.protocol >= 0).then_some(cfg.protocol),
+            legacy: (cfg.version_name.clone(), motd_plain, cfg.max_players),
+            has_icon,
+        })
     }
 
     /// Status Response packet for a client speaking `client_protocol`.
-    pub fn response_for(&self, client_protocol: i32) -> std::borrow::Cow<'_, [u8]> {
-        match &self.fixed_packet {
-            Some(p) => std::borrow::Cow::Borrowed(p),
-            None => std::borrow::Cow::Owned(self.render(client_protocol)),
+    pub fn response_for(&self, client_protocol: i32, online: usize) -> Vec<u8> {
+        let protocol = self.protocol.unwrap_or(client_protocol).to_string();
+        let online = online.to_string();
+        let parts = [&self.prefix, &protocol, &self.middle, &online, &self.suffix];
+        let len: usize = parts.iter().map(|p| p.len()).sum();
+        let mut w = PacketWriter::new(packets::STATUS_ID, len + varint::MAX_VARINT_LEN);
+        w.varint(len as i32);
+        for p in parts {
+            w.bytes(p.as_bytes());
         }
+        w.finish()
     }
 
-    pub fn legacy_response(&self) -> &[u8] {
-        &self.legacy_packet
-    }
-
-    /// The JSON as a client would receive it (for logging/tests).
-    #[cfg(test)]
-    pub fn json_for(&self, protocol: i32) -> String {
-        format!("{}{}{}", self.prefix, protocol, self.suffix)
+    /// Reply to a pre-1.7 ping, already framed.
+    pub fn legacy_response(&self, online: usize) -> Vec<u8> {
+        let (version, motd, max) = &self.legacy;
+        legacy_kick(127, version, motd, online, *max)
     }
 }
 
 /// Legacy 1.4–1.6 server list reply: `0xFF`, UTF-16 length, UTF-16BE payload.
-fn legacy_kick(protocol: i32, version: &str, motd: &str, online: i32, max: i32) -> Vec<u8> {
+fn legacy_kick(protocol: i32, version: &str, motd: &str, online: usize, max: i32) -> Vec<u8> {
     let payload = format!("\u{a7}1\0{protocol}\0{version}\0{motd}\0{online}\0{max}");
     let units: Vec<u16> = payload.encode_utf16().collect();
     let mut out = Vec::with_capacity(3 + units.len() * 2);
@@ -182,13 +161,14 @@ fn legacy_kick(protocol: i32, version: &str, motd: &str, online: i32, max: i32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::buf::Reader;
 
     fn cfg(protocol: i32) -> Status {
         Status {
             version_name: "kilo \"1\"".into(),
             protocol,
             max_players: 20,
-            online_players: 3,
+            online_players: None,
             player_sample: vec!["Steve".into()],
             motd: vec!["&aHi".into()],
             motd_json: None,
@@ -196,27 +176,43 @@ mod tests {
         }
     }
 
-    #[test]
-    fn json_is_valid_and_spliced() {
-        let c = StatusCache::build(&cfg(-1)).unwrap();
-        let v: Value = serde_json::from_str(&c.json_for(770)).unwrap();
-        assert_eq!(v["version"]["protocol"], 770);
-        assert_eq!(v["version"]["name"], "kilo \"1\"");
-        assert_eq!(v["players"]["online"], 3);
-        assert_eq!(v["description"]["color"], "green");
+    fn json(c: &StatusCache, protocol: i32, online: usize) -> Value {
+        let packet = c.response_for(protocol, online);
+        let mut r = Reader::new(&packet);
+        assert_eq!(r.varint().unwrap() as usize, r.remaining());
+        assert_eq!(r.varint().unwrap(), packets::STATUS_ID);
+        let text = r.string(32767).unwrap();
+        assert_eq!(r.remaining(), 0);
+        serde_json::from_str(text).unwrap()
     }
 
     #[test]
-    fn packet_matches_generic_encoder() {
+    fn json_has_the_live_player_count() {
         let c = StatusCache::build(&cfg(-1)).unwrap();
-        assert_eq!(
-            &*c.response_for(770),
-            &packets::status_response(&c.json_for(770))[..]
-        );
-        let fixed = StatusCache::build(&cfg(5)).unwrap();
-        assert_eq!(
-            &*fixed.response_for(999),
-            &packets::status_response(&fixed.json_for(5))[..]
+        for online in [0, 3, 1234] {
+            let v = json(&c, 770, online);
+            assert_eq!(v["version"]["protocol"], 770);
+            assert_eq!(v["version"]["name"], "kilo \"1\"");
+            assert_eq!(v["players"]["online"], online);
+            assert_eq!(v["players"]["max"], 20);
+            assert_eq!(v["players"]["sample"][0]["name"], "Steve");
+            assert_eq!(v["description"]["color"], "green");
+        }
+        let mut plain = cfg(5);
+        plain.player_sample.clear();
+        let v = json(&StatusCache::build(&plain).unwrap(), 999, 1);
+        assert_eq!(v["version"]["protocol"], 5, "a fixed protocol wins");
+        assert!(v["players"].get("sample").is_none());
+
+        let legacy = c.legacy_response(7);
+        let units: Vec<u16> = legacy[3..]
+            .chunks(2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+            .collect();
+        assert!(
+            String::from_utf16(&units)
+                .unwrap()
+                .ends_with("\0Hi\u{0}7\u{0}20")
         );
     }
 

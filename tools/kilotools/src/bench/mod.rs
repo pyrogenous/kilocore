@@ -4,6 +4,7 @@
 pub mod client;
 mod load;
 mod pdf;
+mod players;
 mod server;
 mod startup;
 mod stats;
@@ -18,9 +19,13 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum What {
+    /// Startup and load
     All,
     Startup,
+    /// Server-list pings
     Load,
+    /// Simulated players in the world
+    Players,
 }
 
 impl What {
@@ -29,6 +34,7 @@ impl What {
             What::All => "full",
             What::Startup => "startup",
             What::Load => "load",
+            What::Players => "players",
         }
     }
 }
@@ -102,6 +108,16 @@ pub struct Options {
     #[arg(long, default_value_t = 777)]
     pub protocol: i32,
 
+    /// Player counts to measure, one after another
+    #[arg(long, value_delimiter = ',', default_value = "50,100,200")]
+    pub players: Vec<usize>,
+    /// Seconds between chat messages of each player
+    #[arg(long, default_value_t = 10.0)]
+    pub chat_interval: f64,
+    /// Extra clients that join and then stop reading
+    #[arg(long, default_value_t = 0)]
+    pub stalled: usize,
+
     /// Kilocore binary to measure (implies --no-build)
     #[arg(long)]
     pub binary: Option<PathBuf>,
@@ -165,6 +181,7 @@ pub fn run(root: &Path, o: &Options, ctx: &Ctx) -> Result<PathBuf> {
         ("idle", o.idle),
         ("cooldown", o.cooldown),
         ("probe interval", o.probe_interval),
+        ("chat interval", o.chat_interval),
     ] {
         if !(0.0..=86400.0).contains(&v) {
             bail!("{name} must be between 0 and 86400");
@@ -184,11 +201,15 @@ pub fn run(root: &Path, o: &Options, ctx: &Ctx) -> Result<PathBuf> {
 
     let mut startup_results = None;
     let mut load_results = Vec::new();
-    if o.what != What::Load {
+    let mut player_results = Vec::new();
+    if matches!(o.what, What::All | What::Startup) {
         startup_results = Some(startup::run(root, &o, ctx)?);
     }
-    if o.what != What::Startup {
+    if matches!(o.what, What::All | What::Load) {
         load_results = load::run_all(root, &o, ctx)?;
+    }
+    if o.what == What::Players {
+        player_results = players::run_all(root, &o, ctx)?;
     }
 
     let path = o.out.clone().unwrap_or_else(|| {
@@ -198,10 +219,15 @@ pub fn run(root: &Path, o: &Options, ctx: &Ctx) -> Result<PathBuf> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let (server, command) = match (&startup_results, load_results.first()) {
-        (Some(s), _) => (&s.server, &s.command),
-        (None, Some(l)) => (&l.server, &l.command),
-        (None, None) => bail!("nothing to measure"),
+    let (server, command) = match (
+        &startup_results,
+        load_results.first(),
+        player_results.first(),
+    ) {
+        (Some(s), ..) => (&s.server, &s.command),
+        (None, Some(l), _) => (&l.server, &l.command),
+        (None, None, Some(p)) => (&p.server, &p.command),
+        (None, None, None) => bail!("nothing to measure"),
     };
     let mut info = vec![
         ("Server".to_owned(), server.clone()),
@@ -221,6 +247,14 @@ pub fn run(root: &Path, o: &Options, ctx: &Ctx) -> Result<PathBuf> {
             o.concurrency.max(1)
         ));
     }
+    if !player_results.is_empty() {
+        let counts: Vec<String> = o.players.iter().map(usize::to_string).collect();
+        parts.push(format!(
+            "{} players, {} s each",
+            counts.join(", "),
+            o.duration
+        ));
+    }
     let mut pdf = pdf::Pdf::default();
     pdf::title_page(
         &mut pdf,
@@ -232,12 +266,17 @@ pub fn run(root: &Path, o: &Options, ctx: &Ctx) -> Result<PathBuf> {
         startup::render(s, &mut pdf);
     }
     load::render(&load_results, &mut pdf);
+    players::render(&player_results, &mut pdf);
     pdf.save(&path)?;
     let by_mode: serde_json::Map<String, serde_json::Value> = load_results
         .iter()
         .map(|r| Ok((r.mode().to_owned(), serde_json::to_value(r)?)))
         .collect::<Result<_>>()?;
-    let json = serde_json::json!({ "startup": startup_results, "load": by_mode });
+    let json = serde_json::json!({
+        "startup": startup_results,
+        "load": by_mode,
+        "players": player_results,
+    });
     std::fs::write(
         path.with_extension("json"),
         serde_json::to_string_pretty(&json)?,

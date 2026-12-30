@@ -13,13 +13,14 @@ use crate::net::nbt;
 use crate::net::packets::split_id;
 use crate::net::{play as play_pkt, versions};
 use crate::play::{self, PlaySettings};
+use crate::players::{self, Players};
 use crate::text;
 use serde::Deserialize;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, OwnedSemaphorePermit};
 
 const SERVER_BRAND: &str = "kilocore";
 /// The session server answers in well under a second; give up long before the
@@ -43,6 +44,7 @@ pub struct LoginSettings {
     key: OnceCell<Arc<ServerKey>>,
     http: OnceLock<ureq::Agent>,
     pub play: PlaySettings,
+    pub players: Arc<Players>,
 }
 
 impl LoginSettings {
@@ -52,14 +54,20 @@ impl LoginSettings {
             &text::to_component(&cfg.disconnect_message),
             &mut final_reason,
         );
+        let compression = usize::try_from(cfg.compression_threshold).ok();
         Self {
             online_mode: cfg.online_mode,
-            compression: usize::try_from(cfg.compression_threshold).ok(),
+            compression,
             timeout: Duration::from_millis(cfg.timeout_ms),
             session_server: cfg.session_server.trim_end_matches('/').to_owned(),
             final_reason,
             key: OnceCell::new(),
             http: OnceLock::new(),
+            players: Arc::new(Players::new(
+                play.max_players,
+                compression,
+                play.view_distance,
+            )),
             play,
         }
     }
@@ -112,6 +120,8 @@ struct Joined {
     conn: Conn,
     profile: Profile,
     version: &'static versions::Version,
+    /// Holds their place under `max_players` until they are gone.
+    _slot: OwnedSemaphorePermit,
 }
 
 /// Login and Configuration under the login timeout, then Play without one.
@@ -120,7 +130,7 @@ pub async fn run(conn: Conn, peer: SocketAddr, protocol: i32, s: &LoginSettings)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "login timed out"))??;
     match joined {
-        Some(j) => play::run(j.conn, peer, &j.profile, j.version, &s.play, s.online_mode).await,
+        Some(j) => play::run(j.conn, peer, j.profile, j.version, s).await,
         None => Ok(()),
     }
 }
@@ -166,6 +176,17 @@ async fn negotiate(
         }
     };
 
+    // Versions without a world never take a place: they are sent away after configuration.
+    let slot = match versions::get(protocol).map(|_| s.players.reserve()) {
+        Some(None) => {
+            tracing::info!("{} was turned away: the server is full", profile.name);
+            return reject(conn, &mut body, players::MSG_FULL)
+                .await
+                .map(|()| None);
+        }
+        slot => slot.flatten(),
+    };
+
     if let Some(threshold) = s.compression {
         pkt::set_compression(&mut body, threshold);
         conn.queue(body.as_bytes());
@@ -190,7 +211,7 @@ async fn negotiate(
             other => return Err(invalid(format!("unexpected login packet 0x{other:02x}"))),
         }
     }
-    configuration(conn, &mut body, profile, protocol, s).await
+    configuration(conn, &mut body, profile, protocol, slot, s).await
 }
 
 /// Encryption handshake and session-server check. The outer `Err` is an I/O or
@@ -303,6 +324,7 @@ async fn configuration(
     body: &mut Body,
     profile: Profile,
     protocol: i32,
+    slot: Option<OwnedSemaphorePermit>,
     s: &LoginSettings,
 ) -> io::Result<Option<Joined>> {
     let mut brand = Body::default();
@@ -345,7 +367,7 @@ async fn configuration(
     };
     let brand = client_brand.as_deref().unwrap_or("unknown");
 
-    let Some(v) = versions::get(protocol) else {
+    let (Some(v), Some(slot)) = (versions::get(protocol), slot) else {
         tracing::info!(
             "{} finished configuration (client: {brand}); protocol {protocol} has no world support, disconnecting",
             profile.name,
@@ -393,6 +415,7 @@ async fn configuration(
         conn,
         profile,
         version: v,
+        _slot: slot,
     }))
 }
 

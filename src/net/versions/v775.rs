@@ -40,6 +40,20 @@ pub const DATA: Data = Data {
         sb_move_pos_rot: 0x1F,
         sb_move_rot: 0x20,
         sb_move_status: 0x21,
+        player_info: 0x46,
+        player_info_remove: 0x45,
+        add_entity: 0x01,
+        remove_entities: 0x4D,
+        entity_data: 0x63,
+        entity_move: 0x35,
+        entity_move_rot: 0x36,
+        entity_rot: 0x38,
+        entity_sync: 0x23,
+        rotate_head: 0x53,
+        commands: 0x10,
+        sb_chat: 0x09,
+        sb_command: 0x07,
+        sb_command_signed: 0x08,
     },
     blocks: Blocks {
         air: 0,
@@ -48,6 +62,7 @@ pub const DATA: Data = Data {
         grass_block: 9,
         stone: 1,
     },
+    player_entity: 155,
     registries: &[
         Registry {
             id: "minecraft:worldgen/biome",

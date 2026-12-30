@@ -311,6 +311,35 @@ const PACKETS: &[(&str, &str, &str, &str)] = &[
         "serverbound",
         "move_player_status_only",
     ),
+    ("player_info", "play", "clientbound", "player_info_update"),
+    (
+        "player_info_remove",
+        "play",
+        "clientbound",
+        "player_info_remove",
+    ),
+    ("add_entity", "play", "clientbound", "add_entity"),
+    ("remove_entities", "play", "clientbound", "remove_entities"),
+    ("entity_data", "play", "clientbound", "set_entity_data"),
+    ("entity_move", "play", "clientbound", "move_entity_pos"),
+    (
+        "entity_move_rot",
+        "play",
+        "clientbound",
+        "move_entity_pos_rot",
+    ),
+    ("entity_rot", "play", "clientbound", "move_entity_rot"),
+    ("entity_sync", "play", "clientbound", "entity_position_sync"),
+    ("rotate_head", "play", "clientbound", "rotate_head"),
+    ("commands", "play", "clientbound", "commands"),
+    ("sb_chat", "play", "serverbound", "chat"),
+    ("sb_command", "play", "serverbound", "chat_command"),
+    (
+        "sb_command_signed",
+        "play",
+        "serverbound",
+        "chat_command_signed",
+    ),
 ];
 
 /// Blocks the flat world is made of: (field, block id). Their default states are used.
@@ -402,6 +431,11 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(String)) -> Result<()> {
         states.push((field, id));
     }
 
+    let player_entity =
+        builtin["minecraft:entity_type"]["entries"]["minecraft:player"]["protocol_id"]
+            .as_i64()
+            .ok_or_else(|| anyhow!("minecraft:player missing from registries.json"))?;
+
     // Registry entries: every JSON file under data/minecraft/<registry>/ in the jar.
     let mut registries: BTreeMap<&str, Vec<String>> =
         synced.iter().map(|r| (*r, Vec::new())).collect();
@@ -471,7 +505,15 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(String)) -> Result<()> {
         }
     ));
 
-    let src = render(protocol, &name, &ids, &states, synced, &registries);
+    let src = render(
+        protocol,
+        &name,
+        &ids,
+        &states,
+        player_entity,
+        synced,
+        &registries,
+    );
     fs::create_dir_all(&opts.out_dir)?;
     let path = opts.out_dir.join(format!("v{protocol}.rs"));
     fs::write(&path, src)?;
@@ -671,6 +713,7 @@ fn render(
     name: &str,
     ids: &[(&str, i64)],
     states: &[(&str, i64)],
+    player_entity: i64,
     order: &[&str],
     registries: &BTreeMap<&str, Vec<String>>,
 ) -> String {
@@ -695,6 +738,7 @@ fn render(
         let _ = writeln!(s, "        {field}: {id},");
     }
     let _ = writeln!(s, "    }},");
+    let _ = writeln!(s, "    player_entity: {player_entity},");
     let _ = writeln!(s, "    registries: &[");
     for reg in order {
         let entries = &registries[reg];

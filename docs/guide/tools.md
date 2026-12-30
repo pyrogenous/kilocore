@@ -29,7 +29,7 @@ On Windows you cannot replace a program while it runs. If a server from `target/
 
 ## Benchmark and ping
 
-`bench` measures startup, memory and load, and `ping` checks one running server. [Performance](./performance#try-it-yourself) explains both.
+`bench` measures startup, memory, load and many players at once, and `ping` checks one running server. [Performance](./performance#try-it-yourself) explains both.
 
 ```sh
 cargo run --release -- ping play.example.com 25565

@@ -12,10 +12,12 @@ For now there is one world, and it is flat: a layer of grass on two layers of di
 
 You can walk, run, jump, and fly in creative mode. The world loads around you as you move.
 
+You are not alone in it: you see the other players and can [chat](./chat) with them. You see someone when they are within your server's view distance.
+
 The rest is still ahead of us:
 
 - The server ignores blocks you break or place, so you cannot build.
-- You are alone. Other players may be connected, but you do not see each other or chat yet.
+- You see others walk, turn and fly, but not yet crouch, swing their arm or hold something. You cannot hit them either.
 - There are no mobs, no items to collect and no day-to-day survival.
 - Nothing is remembered. You always start at the center of the world.
 

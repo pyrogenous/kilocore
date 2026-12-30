@@ -89,14 +89,6 @@ impl<'a> Handshake<'a> {
     }
 }
 
-/// Encodes a Status Response carrying the given JSON.
-#[cfg(test)]
-pub fn status_response(json: &str) -> Vec<u8> {
-    let mut w = PacketWriter::new(STATUS_ID, json.len() + 5);
-    w.string(json);
-    w.finish()
-}
-
 /// Encodes a Pong Response echoing the client's payload.
 pub fn pong(payload: i64) -> Vec<u8> {
     let mut w = PacketWriter::new(PING_ID, 8);

@@ -16,9 +16,34 @@ pub const MAX_FRAME: usize = 64 * 1024;
 /// Largest uncompressed packet accepted from a client.
 pub const MAX_PACKET: usize = 256 * 1024;
 const READ_CHUNK: usize = 1024;
+/// Capacity the send buffer keeps between flushes.
+const KEEP_WBUF: usize = 8 * 1024;
 
 fn invalid(msg: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+/// Appends the packet to `out` as it goes on the wire before encryption: length
+/// prefix and, with a compression threshold, the compressed format.
+pub fn frame(body: &[u8], compression: Option<usize>, out: &mut Vec<u8>) {
+    match compression {
+        None => {
+            varint::encode(body.len() as i32, out);
+            out.extend_from_slice(body);
+        }
+        Some(t) if body.len() >= t => {
+            let packed = compression::compress(body);
+            let data_len = body.len() as i32;
+            varint::encode((varint::encoded_len(data_len) + packed.len()) as i32, out);
+            varint::encode(data_len, out);
+            out.extend_from_slice(&packed);
+        }
+        Some(_) => {
+            varint::encode(body.len() as i32 + 1, out);
+            out.push(0); // Data Length 0: not compressed
+            out.extend_from_slice(body);
+        }
+    }
 }
 
 pub struct Conn {
@@ -30,6 +55,8 @@ pub struct Conn {
     inflated: Vec<u8>,
     /// Outgoing bytes, already framed and encrypted.
     wbuf: Vec<u8>,
+    /// Bytes of `wbuf` already written to the socket.
+    written: usize,
     decrypt: Option<Cfb8>,
     encrypt: Option<Cfb8>,
     /// Set Compression threshold, once sent.
@@ -46,6 +73,7 @@ impl Conn {
             pos: 0,
             inflated: Vec::new(),
             wbuf: Vec::with_capacity(512),
+            written: 0,
             decrypt: None,
             encrypt: None,
             compression: None,
@@ -125,27 +153,16 @@ impl Conn {
     /// Frames (and compresses, encrypts) a packet into the send buffer.
     pub fn queue(&mut self, body: &[u8]) {
         let start = self.wbuf.len();
-        match self.compression {
-            None => {
-                varint::encode(body.len() as i32, &mut self.wbuf);
-                self.wbuf.extend_from_slice(body);
-            }
-            Some(t) if body.len() >= t => {
-                let packed = compression::compress(body);
-                let data_len = body.len() as i32;
-                varint::encode(
-                    (varint::encoded_len(data_len) + packed.len()) as i32,
-                    &mut self.wbuf,
-                );
-                varint::encode(data_len, &mut self.wbuf);
-                self.wbuf.extend_from_slice(&packed);
-            }
-            Some(_) => {
-                varint::encode(body.len() as i32 + 1, &mut self.wbuf);
-                self.wbuf.push(0); // Data Length 0: not compressed
-                self.wbuf.extend_from_slice(body);
-            }
+        frame(body, self.compression, &mut self.wbuf);
+        if let Some(c) = &mut self.encrypt {
+            c.encrypt(&mut self.wbuf[start..]);
         }
+    }
+
+    /// Queues packets that [`frame`] already framed with this connection's threshold.
+    pub fn queue_framed(&mut self, framed: &[u8]) {
+        let start = self.wbuf.len();
+        self.wbuf.extend_from_slice(framed);
         if let Some(c) = &mut self.encrypt {
             c.encrypt(&mut self.wbuf[start..]);
         }
@@ -183,14 +200,22 @@ impl Conn {
 
     /// Bytes queued but not yet flushed.
     pub fn pending(&self) -> usize {
-        self.wbuf.len()
+        self.wbuf.len() - self.written
     }
 
+    /// Writes what is queued. Can be cancelled: the next flush goes on from there.
     pub async fn flush(&mut self) -> io::Result<()> {
-        if !self.wbuf.is_empty() {
-            self.stream.write_all(&self.wbuf).await?;
-            self.wbuf.clear();
+        while self.written < self.wbuf.len() {
+            let n = self.stream.write(&self.wbuf[self.written..]).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            self.written += n;
         }
+        self.wbuf.clear();
+        self.written = 0;
+        // Joining needs a large buffer once; do not keep it for the whole session.
+        self.wbuf.shrink_to(KEEP_WBUF);
         Ok(())
     }
 
