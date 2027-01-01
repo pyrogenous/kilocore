@@ -43,33 +43,99 @@ impl FromStr for Part {
     }
 }
 
-/// The version after increasing `part`. A pre-release suffix is dropped, and
-/// releasing 1.2.3-rc.1 as a patch means releasing 1.2.3 itself.
-pub fn bumped(version: &str, part: Part) -> Result<String, String> {
+/// How finished a release is. The names are the usual semver pre-release tags, whose
+/// alphabetical order is also their order of precedence: `1.2.0-alpha.1` is older than
+/// `1.2.0-beta.1`, then comes `1.2.0-rc.1`, and `1.2.0` itself is the newest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Channel {
+    Alpha,
+    Beta,
+    Rc,
+    Stable,
+}
+
+impl Channel {
+    pub const ALL: [Channel; 4] = [Channel::Stable, Channel::Rc, Channel::Beta, Channel::Alpha];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Channel::Alpha => "alpha",
+            Channel::Beta => "beta",
+            Channel::Rc => "rc",
+            Channel::Stable => "stable",
+        }
+    }
+}
+
+impl fmt::Display for Channel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl FromStr for Channel {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        Channel::ALL
+            .into_iter()
+            .find(|c| c.name() == s)
+            .ok_or_else(|| format!("unknown channel {s:?} (stable, alpha, beta or rc)"))
+    }
+}
+
+/// The next version after increasing `part`, released on `channel`.
+///
+/// A pre-release already carries the number it leads to. So `minor` after 0.4.0-beta.1
+/// stays at 0.4.0: it gives 0.4.0-beta.2, 0.4.0-rc.1 or, on the stable channel, 0.4.0.
+pub fn bumped(version: &str, part: Part, channel: Channel) -> Result<String, String> {
     let bad = || format!("{version:?} is not a semantic version");
+    let number = |n: &str| {
+        if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        n.parse::<u64>().map_err(|_| bad())
+    };
     let without_build = version.split('+').next().unwrap_or_default();
     let (core, pre) = match without_build.split_once('-') {
-        Some((core, pre)) if !pre.is_empty() => (core, true),
-        Some(_) => return Err(bad()),
-        None => (without_build, false),
+        Some((_, "")) => return Err(bad()),
+        Some((core, pre)) => (core, Some(pre)),
+        None => (without_build, None),
     };
-    let numbers = core
-        .split('.')
-        .map(|n| {
-            if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(bad());
-            }
-            n.parse::<u64>().map_err(|_| bad())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let numbers = core.split('.').map(number).collect::<Result<Vec<_>, _>>()?;
     let [major, minor, patch] = numbers[..] else {
         return Err(bad());
     };
-    Ok(match part {
+    let same_core = pre.is_some()
+        && match part {
+            Part::Major => minor == 0 && patch == 0,
+            Part::Minor => patch == 0,
+            Part::Patch => true,
+        };
+    let core = match part {
+        _ if same_core => core.to_owned(),
         Part::Major => format!("{}.0.0", major + 1),
         Part::Minor => format!("{major}.{}.0", minor + 1),
-        Part::Patch => format!("{major}.{minor}.{}", if pre { patch } else { patch + 1 }),
-    })
+        Part::Patch => format!("{major}.{minor}.{}", patch + 1),
+    };
+    if channel == Channel::Stable {
+        return Ok(core);
+    }
+    let mut count = 1;
+    if let Some(pre) = pre.filter(|_| same_core) {
+        let (name, n) = pre
+            .split_once('.')
+            .ok_or_else(|| format!("cannot continue from {version}: expected {core}-beta.1"))?;
+        let current: Channel = name.parse()?;
+        if channel < current {
+            return Err(format!(
+                "{core} is already at {current}, {channel} is older"
+            ));
+        }
+        if channel == current {
+            count = number(n)? + 1;
+        }
+    }
+    Ok(format!("{core}-{channel}.{count}"))
 }
 
 /// Byte range of the version string inside the table that starts with `header` and
@@ -146,15 +212,54 @@ mod tests {
             ("0.1.4", Part::Minor, "0.2.0"),
             ("0.1.4", Part::Major, "1.0.0"),
             ("0.3.0-rc.1", Part::Patch, "0.3.0"),
-            ("0.3.0-rc.1", Part::Minor, "0.4.0"),
+            ("0.3.0-rc.1", Part::Minor, "0.3.0"),
+            ("0.3.1-rc.1", Part::Minor, "0.4.0"),
+            ("0.3.0-rc.1", Part::Major, "1.0.0"),
+            ("1.0.0-rc.1", Part::Major, "1.0.0"),
             ("1.2.3+a-b", Part::Patch, "1.2.4"),
         ] {
-            assert_eq!(bumped(from, part).unwrap(), to, "{from} {part}");
+            let got = bumped(from, part, Channel::Stable).unwrap();
+            assert_eq!(got, to, "{from} {part}");
         }
         for bad in ["", "1.2", "1.2.3.4", "1.x.3", "v1.2.3", "1.2.3-", "1.+2.3"] {
-            assert!(bumped(bad, Part::Patch).is_err(), "{bad}");
+            for channel in Channel::ALL {
+                assert!(bumped(bad, Part::Patch, channel).is_err(), "{bad}");
+            }
         }
         assert!("huge".parse::<Part>().is_err());
+    }
+
+    #[test]
+    fn numbers_pre_releases() {
+        use Channel::{Alpha, Beta, Rc};
+        for (from, part, channel, to) in [
+            ("0.3.0", Part::Minor, Alpha, "0.4.0-alpha.1"),
+            ("0.3.0", Part::Patch, Beta, "0.3.1-beta.1"),
+            ("0.3.0", Part::Major, Rc, "1.0.0-rc.1"),
+            ("0.4.0-alpha.1", Part::Minor, Alpha, "0.4.0-alpha.2"),
+            ("0.4.0-beta.9", Part::Patch, Beta, "0.4.0-beta.10"),
+            ("0.4.0-alpha.3", Part::Minor, Beta, "0.4.0-beta.1"),
+            ("0.4.0-beta.2", Part::Minor, Rc, "0.4.0-rc.1"),
+            ("0.4.0-rc.2", Part::Major, Alpha, "1.0.0-alpha.1"),
+            ("0.4.1-rc.2", Part::Minor, Alpha, "0.5.0-alpha.1"),
+        ] {
+            assert_eq!(
+                bumped(from, part, channel).unwrap(),
+                to,
+                "{from} {part} {channel}"
+            );
+        }
+        // Would be older than what is out, or has no number to continue from.
+        for (from, channel) in [
+            ("0.4.0-rc.1", Beta),
+            ("0.4.0-beta.1", Alpha),
+            ("0.4.0-beta", Beta),
+            ("0.4.0-beta.x", Beta),
+            ("0.4.0-dev.1", Beta),
+        ] {
+            assert!(bumped(from, Part::Minor, channel).is_err(), "{from}");
+        }
+        assert!("nightly".parse::<Channel>().is_err());
     }
 
     #[test]

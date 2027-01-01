@@ -2,7 +2,8 @@
 # GitHub release with the binaries and their SHA-256 files (used by `kilocore update`).
 #
 # Start it from the Actions tab ("Release" > "Run workflow", pick patch/minor/major)
-# or with `gh workflow run release.yml -f bump=patch`.
+# or with `gh workflow run release.yml -f bump=patch`. A channel other than stable makes
+# a pre-release such as v0.4.0-beta.1: `-f bump=minor -f channel=beta`.
 name: Release
 
 on:
@@ -13,6 +14,11 @@ on:
         type: choice
         options: [patch, minor, major]
         default: patch
+      channel:
+        description: "stable, or a pre-release for testing"
+        type: choice
+        options: [stable, rc, beta, alpha]
+        default: stable
 
 permissions:
   contents: write
@@ -42,14 +48,15 @@ jobs:
         id: bump
         env:
           BUMP: ${{ inputs.bump }}
+          CHANNEL: ${{ inputs.channel }}
         run: |
-          version=$(cargo run --quiet --locked --manifest-path tools/Cargo.toml -p bump -- "$BUMP")
+          version=$(cargo run --quiet --locked --manifest-path tools/Cargo.toml -p bump -- "$BUMP" "--channel=$CHANNEL")
           if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
             echo "::error::tag v$version already exists"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Releasing v$version ($BUMP)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Releasing v$version ($BUMP, $CHANNEL)" >> "$GITHUB_STEP_SUMMARY"
       - name: Test
         run: cargo test --locked
       - name: Commit and tag
@@ -126,7 +133,18 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           ls -l release-assets
+          flags=()
+          if [[ "$VERSION" == *-* ]]; then
+            # Keeps it out of "latest", which the download links and `kilocore update` use.
+            flags+=(--prerelease)
+          else
+            # A stable release lists everything since the last stable one, not since its last pre-release.
+            previous=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||' \
+              | { grep -vFx "v$VERSION" || true; } | { grep -v -- - || true; } | sort -V | tail -n 1)
+            [[ -n "$previous" ]] && flags+=(--notes-start-tag "$previous")
+          fi
           gh release create "v$VERSION" release-assets/* \
             --verify-tag \
             --title "kilocore v$VERSION" \
-            --generate-notes
+            --generate-notes \
+            "${flags[@]}"

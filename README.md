@@ -238,7 +238,8 @@ On hybrid CPUs the server is pinned to one performance core and the load generat
 Versions follow [semver](https://semver.org/) and live in `Cargo.toml`. To publish one, start the **Release** workflow from the Actions tab and pick patch, minor or major, or use the [GitHub CLI](https://cli.github.com/):
 
 ```sh
-gh workflow run release.yml -f bump=minor
+gh workflow run release.yml -f bump=minor                   # 0.3.0 to 0.4.0
+gh workflow run release.yml -f bump=minor -f channel=beta   # pre-release 0.4.0-beta.1 (alpha, beta or rc)
 ```
 
 The workflow:

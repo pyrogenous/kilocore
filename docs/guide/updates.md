@@ -29,6 +29,8 @@ It shows what is new and asks before it changes anything. Then it downloads the 
 | `kilocore update --yes` | Install without asking, for scripts. |
 | `kilocore update --pre` | Include test versions. |
 
+Test versions have a code after the number, such as `0.4.0-beta.1`: `alpha` is unfinished, `beta` needs testing, and `rc` is about to become the release. While you run one, keep using `--pre`, or you will only hear of the next finished version.
+
 If you followed the [Linux service setup](./hosting#keep-it-running-on-linux), update like this:
 
 ```sh
