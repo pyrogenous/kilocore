@@ -103,8 +103,9 @@ impl Game {
 }
 
 /// What a player is told about themselves after joining.
-fn own_state(v: &versions::Ids) -> [i32; 5] {
+fn own_state(v: &versions::Ids) -> [i32; 6] {
     [
+        v.commands,
         v.player_abilities,
         v.entity_event,
         v.set_held_slot,
@@ -203,7 +204,7 @@ fn same_account_replaces_the_old_connection() {
     let first = join(&p, "A", pose(0.5, 0.5));
     let second = join(&p, "A", pose(0.5, 0.5));
     hub.handle_events();
-    assert_eq!(first.outbox.closed(), Some(MSG_DUPLICATE));
+    assert_eq!(first.outbox.closed().as_deref(), Some(MSG_DUPLICATE));
     assert_eq!(second.outbox.closed(), None);
     // The old connection ending later must not remove the new player.
     drop(first);
@@ -333,7 +334,7 @@ fn a_full_outbox_closes_only_the_slow_client() {
     }
     assert!(lines >= 500, "the other player got every line");
     assert_eq!(fast.outbox.closed(), None);
-    assert_eq!(slow.outbox.closed(), Some(MSG_SLOW));
+    assert_eq!(slow.outbox.closed().as_deref(), Some(MSG_SLOW));
     assert!(frames(&slow).is_empty(), "its frames were freed");
 }
 
@@ -359,7 +360,7 @@ async fn outbox_wakes_its_reader() {
         tokio::task::yield_now().await;
     }
     o.close("bye");
-    assert_eq!(reader.await.unwrap(), (100, "bye"));
+    assert_eq!(reader.await.unwrap(), (100, "bye".into()));
     assert_eq!(o.wait_closed().await, "bye");
 }
 
@@ -385,4 +386,103 @@ fn list_names_everyone_or_counts() {
     assert!(text.contains("There are 150 of a max of 500 players online: P000, P001"));
     assert!(text.contains("P099 and 50 more"));
     assert!(frames(&all[1]).is_empty(), "only for who asked");
+}
+
+fn console(g: &mut Game, c: HubCommand) -> String {
+    g.hub.console(c)
+}
+
+#[test]
+fn op_and_deop_take_effect_at_once() {
+    let mut g = Game::new(GameMode::Survival, 2);
+    let v = &versions::get(777).unwrap().data.ids;
+    let ask = |g: &mut Game| {
+        g.members[0].game_mode_command(GameMode::Creative, None);
+        g.hub.handle_events();
+        g.members[0].game_mode()
+    };
+    assert_eq!(ask(&mut g), GameMode::Survival);
+    g.sent(0);
+    g.sent(1);
+
+    assert_eq!(console(&mut g, HubCommand::Op("p0".into())), "");
+    assert!(g.members[0].is_operator() && !g.members[1].is_operator());
+    assert_eq!(g.sent(0), [v.entity_event, v.commands, v.system_chat]);
+    assert!(g.sent(1).is_empty());
+    assert_eq!(ask(&mut g), GameMode::Creative);
+    let again = console(&mut g, HubCommand::Op("P0".into()));
+    assert_eq!(again, "P0 is already an operator.");
+
+    g.hub.set_mode(0, GameMode::Survival);
+    g.sent(0);
+    assert_eq!(console(&mut g, HubCommand::Deop("P0".into())), "");
+    assert_eq!(g.sent(0), [v.entity_event, v.commands, v.system_chat]);
+    assert_eq!(ask(&mut g), GameMode::Survival);
+    let again = console(&mut g, HubCommand::Deop("P0".into()));
+    assert_eq!(again, "P0 is not an operator.");
+}
+
+#[test]
+fn operators_are_remembered_while_away() {
+    let p = players(10);
+    let mut hub = Hub::new(&p);
+    // From the settings, in another case.
+    hub.console(HubCommand::Deop("ADMIN".into()));
+    hub.console(HubCommand::Op("Steve".into()));
+    let (admin, steve) = (join(&p, "Admin", pose(0.5, 0.5)), {
+        join(&p, "steve", pose(0.5, 0.5))
+    });
+    hub.handle_events();
+    assert!(!admin.is_operator() && steve.is_operator());
+}
+
+#[test]
+fn console_commands_reach_the_players() {
+    let mut g = Game::new(GameMode::Survival, 2);
+    let v = &versions::get(777).unwrap().data.ids;
+    let mode = |name: &str| HubCommand::GameMode(GameMode::Creative, name.into());
+    assert_eq!(console(&mut g, mode("P1")), "");
+    assert_eq!(g.members[1].game_mode(), GameMode::Creative);
+    assert_eq!(g.members[0].game_mode(), GameMode::Survival);
+    assert_eq!(
+        console(&mut g, mode("P7")),
+        "No player called P7 is online."
+    );
+
+    let list = console(&mut g, HubCommand::List);
+    let (a, b) = (g.members[0].entity_id, g.members[1].entity_id);
+    assert_eq!(
+        list,
+        format!(
+            "2 of 10 players online\nP0 (entity {a}, 26.3 / protocol 777)\nP1 (entity {b}, 26.3 / protocol 777)"
+        )
+    );
+
+    g.sent(0);
+    g.sent(1);
+    assert_eq!(console(&mut g, HubCommand::Say("hi & bye".into())), "");
+    assert_eq!(
+        (g.sent(0), g.sent(1)),
+        (vec![v.system_chat], vec![v.system_chat])
+    );
+
+    let kick = |name: &str, why: Option<&str>| HubCommand::Kick(name.into(), why.map(Into::into));
+    assert_eq!(console(&mut g, kick("p0", Some("be nice"))), "");
+    assert_eq!(g.members[0].outbox.closed().as_deref(), Some("be nice"));
+    assert_eq!(g.members[1].outbox.closed(), None);
+    assert_eq!(console(&mut g, kick("P1", None)), "");
+    assert_eq!(g.members[1].outbox.closed().as_deref(), Some(MSG_KICKED));
+}
+
+#[test]
+fn a_stopping_server_sends_everyone_away() {
+    let p = players(10);
+    let mut hub = Hub::new(&p);
+    let early = join(&p, "early", pose(0.5, 0.5));
+    p.send(Event::ShutDown);
+    let late = join(&p, "late", pose(0.5, 0.5));
+    hub.handle_events();
+    for m in [early, late] {
+        assert_eq!(m.outbox.closed().as_deref(), Some(MSG_CLOSED));
+    }
 }

@@ -213,7 +213,6 @@ async fn join_any_world(c: &mut Conn, protocol: i32, view: i32) -> InWorld {
     r.varint().unwrap();
     assert_eq!(r.varint().unwrap(), view);
 
-    assert_eq!(recv(c).await.0, ids.commands);
     let (id, data) = recv(c).await;
     assert_eq!(id, ids.player_position);
     let mut r = Reader::new(&data);

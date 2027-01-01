@@ -115,7 +115,7 @@ impl Hub {
         let s = &mut e.state;
         s.vitals.forget_sent();
         let (mode, inv) = (s.mode, &s.inventory);
-        let level = game::ENTITY_OPERATOR_0 + if e.handle.operator { 2 } else { 0 };
+        let level = game::ENTITY_OPERATOR_0 + if e.handle.is_operator() { 2 } else { 0 };
         let frame = self
             .enc
             .add(|b| game::abilities(b, v, mode))
@@ -203,7 +203,7 @@ impl Hub {
             Action::Sneak(on) => state.sneaking = on,
             Action::Sprint(on) => state.sprinting = on,
             Action::SetMode(mode) => {
-                if self.entries[i].handle.operator {
+                if self.entries[i].handle.is_operator() {
                     self.set_mode(i, mode);
                 }
             }

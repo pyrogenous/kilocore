@@ -1,4 +1,5 @@
 mod config;
+mod console;
 mod data;
 mod entities;
 mod http;
@@ -152,11 +153,17 @@ fn start(config_path: PathBuf, started: Instant) -> Result<(), Box<dyn std::erro
             if shared.status.has_icon { "yes" } else { "no" },
             started.elapsed().as_secs_f64() * 1000.0
         );
-        tokio::spawn(shared.login.players.clone().run());
+        let players = shared.login.players.clone();
+        tokio::spawn(players.clone().run());
+        let stop = Arc::new(tokio::sync::Notify::new());
+        console::spawn(players.clone(), stop.clone(), started);
         tokio::select! {
             _ = server::run(listener, shared, cfg.network.max_connections) => {}
-            _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
+            _ = tokio::signal::ctrl_c() => {}
+            () = stop.notified() => {}
         }
+        tracing::info!("shutting down");
+        players.shut_down().await;
         Ok::<(), Box<dyn std::error::Error>>(())
     })
 }

@@ -29,7 +29,7 @@ Hold <kbd>Tab</kbd> to see everyone's name and how good their connection is.
 | `/ping` | Shows the delay between you and the server. |
 | `/gamemode <mode> [player]` | Changes your game mode, or that of another player. Only for operators. |
 
-Operators are the players listed under [`operators`](./configuration#world) in the settings. There are no other commands for administrators yet, such as kicking or banning someone.
+Operators are the players listed under [`operators`](./configuration#world) in the settings. To make someone an operator right away, or to kick a player, use the [server console](./console).
 
 ::: warning Offline mode
 With `online_mode = false` nobody's name is checked, so anyone can join as one of your operators. Leave the list empty on such a server unless a proxy checks the players.

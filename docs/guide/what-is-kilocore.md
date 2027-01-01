@@ -32,7 +32,7 @@ Kilocore is young, and it is better you hear this now than after inviting your f
 - **Nothing is saved.** What players built and carried is gone when the server stops. This is what we are working on next.
 - **It is not full survival.** There is no crafting, no chests or furnaces that open, no mobs and no fighting.
 - **The world stands still.** Water does not flow, sand does not fall, crops do not grow, redstone does nothing and it is always day.
-- There are no plugins, and `/gamemode` is the only command for administrators.
+- There are no plugins, and no bans or whitelist. Administrators have `/gamemode` and a small [console](./console).
 
 The [milestones](./milestones) show what comes next.
 

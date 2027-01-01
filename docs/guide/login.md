@@ -38,6 +38,8 @@ In offline mode a player's ID is made from their name, the same way the official
 | Your connection is too slow for this server | The player's game or connection could not keep up with what the server sent. |
 | Illegal characters in chat | A chat message contained characters the game never sends. |
 | Kicked for spamming | They kept sending messages [faster than allowed](./chat#limits). |
+| Kicked by an operator | Someone used `kick` in the [server console](./console) without giving a reason. |
+| Server closed | The server was stopped. |
 | Timed out | The connection was lost, or the player's computer stopped answering. |
 | Invalid move player packet received | The game sent an impossible position. |
 

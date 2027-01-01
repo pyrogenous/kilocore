@@ -33,6 +33,10 @@ impl GameMode {
         ["survival", "creative", "adventure", "spectator"][self as usize]
     }
 
+    pub fn by_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.name() == name)
+    }
+
     /// Has health, gets hungry and uses items up.
     pub fn is_mortal(self) -> bool {
         matches!(self, GameMode::Survival | GameMode::Adventure)

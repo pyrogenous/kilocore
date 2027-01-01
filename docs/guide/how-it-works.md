@@ -63,6 +63,7 @@ Every Minecraft release moves things around: message numbers, block numbers, sma
 |---|---|
 | `src/main.rs` | Start-up and command line |
 | `src/config.rs` | `server.toml` and its defaults |
+| `src/console.rs` | Commands typed into the server |
 | `src/server.rs` | Accepting connections and the server list |
 | `src/status.rs`, `src/text.rs` | The prepared answer, colors and gradients |
 | `src/login.rs` | Login and account checks |

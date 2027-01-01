@@ -19,6 +19,7 @@ use crate::text;
 use crate::world::{ChunkPos, Encoded, Maker, SEA_LEVEL, World};
 use bytes::Bytes;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
@@ -57,7 +58,9 @@ const COMMANDS: [(&str, &[&str], &str); 4] = [
 ];
 
 /// The commands a player can use.
-fn commands(operator: bool) -> &'static [(&'static str, &'static [&'static str], &'static str)] {
+pub fn commands(
+    operator: bool,
+) -> &'static [(&'static str, &'static [&'static str], &'static str)] {
     &COMMANDS[..COMMANDS.len() - !operator as usize]
 }
 
@@ -169,18 +172,18 @@ fn wrap_degrees(a: f32) -> f32 {
 
 /// An error that ends the session with a message on the player's screen.
 #[derive(Debug)]
-struct Kick(&'static str);
+struct Kick(Cow<'static, str>);
 
 impl std::fmt::Display for Kick {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.0)
     }
 }
 
 impl std::error::Error for Kick {}
 
-fn kick(reason: &'static str) -> io::Error {
-    io::Error::other(Kick(reason))
+fn kick(reason: impl Into<Cow<'static, str>>) -> io::Error {
+    io::Error::other(Kick(reason.into()))
 }
 
 /// Slows down players who send chat lines too fast.
@@ -330,16 +333,13 @@ impl Session<'_> {
                     self.tell(&json!(text));
                 }
                 "help" => {
-                    for (name, _, what) in commands(m.operator) {
+                    for (name, _, what) in commands(m.is_operator()) {
                         self.tell(&json!(format!("/{name}: {what}")));
                     }
                 }
-                "gamemode" if m.operator => {
+                "gamemode" if m.is_operator() => {
                     let mut words = line.split(' ').skip(1);
-                    let mode = words.next().and_then(|w| {
-                        let all = GameMode::ALL.into_iter();
-                        all.into_iter().find(|m| m.name() == w)
-                    });
+                    let mode = words.next().and_then(GameMode::by_name);
                     match (mode, words.next(), words.next()) {
                         (Some(mode), target, None) => {
                             m.game_mode_command(mode, target.map(str::to_owned));
@@ -503,7 +503,7 @@ pub async fn run(
     drop(ses.member.take());
     match result {
         Err(e) => match e.get_ref().and_then(|e| e.downcast_ref::<Kick>()) {
-            Some(&Kick(reason)) => {
+            Some(Kick(reason)) => {
                 tracing::info!("{name} was kicked: {reason}");
                 ses.disconnect(reason).await
             }
@@ -546,12 +546,6 @@ async fn play(
         online_mode: settings.online_mode,
     };
     pkt::login(&mut ses.body, v, &join);
-    ses.conn.queue(ses.body.as_bytes());
-    let words: Vec<_> = commands(settings.players.is_operator(&profile.name))
-        .iter()
-        .map(|(name, words, _)| (*name, *words))
-        .collect();
-    pkt::commands(&mut ses.body, v, &words);
     ses.conn.queue(ses.body.as_bytes());
 
     // Looking for a place to stand takes a moment the first time.

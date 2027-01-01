@@ -52,7 +52,7 @@ INFO wrote default config to server.toml
 INFO kilocore v0.2.0 listening on 0.0.0.0:25565 (online mode, icon: no) - ready in 2.1 ms
 ```
 
-That is it, your server is running. Leave the window open. To stop the server, press <kbd>Ctrl</kbd>+<kbd>C</kbd>.
+That is it, your server is running. Leave the window open. To stop the server, type `stop` in it and press <kbd>Enter</kbd>. There are [more commands](./console).
 
 ## 3. Join it
 

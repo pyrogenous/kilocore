@@ -57,6 +57,7 @@ Finished on 30 December 2026, for the release after v0.2.0.
 - items on the ground, the inventory, and what others hold and wear
 - health, hunger, eating, falling, drowning, dying and coming back
 - `/gamemode` for [operators](./world#game-mode)
+- a [server console](./console): make operators, kick players, send messages and stop the server by typing in its window
 
 ## A home on the web
 

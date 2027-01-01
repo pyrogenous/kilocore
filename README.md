@@ -157,6 +157,10 @@ Blocks break with vanilla's timing, tools and drops, and take vanilla's shape wh
 
 Players on any mix of 26.1 to 26.3 see each other move, and the server list and the tab list show who is really online. When `max_players` are in, the next one is turned away. Chat is limited to 256 characters and, after a burst of 10, one message a second. The commands are `/help`, `/list`, `/ping` and, for operators, `/gamemode`.
 
+### Console
+
+The server reads commands from stdin, one per line, with or without `/`: `op`, `deop`, `gamemode <mode> <player>`, `say`, `list`, `kick <player> [reason]`, `status`, `help` and `stop`. It is plain text without prompts or escape codes, so it works through pipes. When stdin is closed or empty, the server runs on without a console. `op` and `deop` last until the server stops; `operators` in `server.toml` is permanent.
+
 Movement goes out 10 times a second, and each message is encoded once per game version and shared by everyone who receives it. Every player has a queue of at most 512 KiB: a client that stops reading is disconnected instead of filling the server's memory.
 
 ## Updates

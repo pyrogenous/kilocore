@@ -426,6 +426,11 @@ impl World {
         store.slots.shrink_to_fit();
     }
 
+    /// Chunks in memory.
+    pub fn chunks(&self) -> usize {
+        self.lock().slots.len()
+    }
+
     #[cfg(test)]
     pub fn cached(&self) -> (usize, usize) {
         let s = self.lock();

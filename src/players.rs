@@ -8,6 +8,7 @@
 //! Each broadcast packet is encoded once per protocol, already framed and compressed,
 //! into [`Bytes`]; recipients get references to it.
 
+use crate::console::HubCommand;
 use crate::entities::{Items, chunk_of};
 use crate::inventory::{Inventory, ItemStack};
 use crate::mechanics::{State, Vitals};
@@ -18,15 +19,18 @@ use crate::net::login::Profile;
 use crate::net::nbt;
 use crate::net::play::{self as pkt, GameMode, Pose};
 use crate::net::versions::{self, Version};
+use crate::play::commands;
+use crate::text;
 use crate::world::{BlockPos, ChunkPos, Maker, World};
 use bytes::Bytes;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 
 /// The game runs at vanilla's 20 ticks per second.
 const TICK: Duration = Duration::from_millis(50);
@@ -50,6 +54,10 @@ const LIST_NAMES: usize = 100;
 pub const MSG_FULL: &str = "The server is full!";
 pub const MSG_SLOW: &str = "Your connection is too slow for this server";
 const MSG_DUPLICATE: &str = "You logged in from another location";
+const MSG_KICKED: &str = "Kicked by an operator";
+const MSG_CLOSED: &str = "Server closed";
+/// How long the players get to leave when the server stops.
+const SHUT_DOWN: Duration = Duration::from_secs(5);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // The state behind these locks is valid after every statement.
@@ -67,7 +75,7 @@ pub struct Outbox {
 struct Queue {
     frames: VecDeque<Bytes>,
     cost: usize,
-    closed: Option<&'static str>,
+    closed: Option<Cow<'static, str>>,
 }
 
 impl Outbox {
@@ -99,9 +107,9 @@ impl Outbox {
     }
 
     /// Drops what is queued and tells the player's task to disconnect.
-    fn close(&self, reason: &'static str) {
+    fn close(&self, reason: impl Into<Cow<'static, str>>) {
         let mut q = lock(&self.queue);
-        q.closed.get_or_insert(reason);
+        q.closed.get_or_insert(reason.into());
         q.frames = VecDeque::new();
         q.cost = 0;
         drop(q);
@@ -109,8 +117,8 @@ impl Outbox {
     }
 
     /// Why the client must go, if it must.
-    pub fn closed(&self) -> Option<&'static str> {
-        lock(&self.queue).closed
+    pub fn closed(&self) -> Option<Cow<'static, str>> {
+        lock(&self.queue).closed.clone()
     }
 
     /// Waits until there are frames or the outbox is closed. Can be cancelled.
@@ -127,7 +135,7 @@ impl Outbox {
     }
 
     /// Waits until the outbox is closed, and says why. Can be cancelled.
-    pub async fn wait_closed(&self) -> &'static str {
+    pub async fn wait_closed(&self) -> Cow<'static, str> {
         loop {
             if let Some(reason) = self.closed() {
                 return reason;
@@ -149,8 +157,8 @@ pub struct Handle {
     pub entity_id: i32,
     profile: Profile,
     version: &'static Version,
-    /// May change game modes.
-    pub operator: bool,
+    /// May change game modes. Set by the hub.
+    operator: AtomicBool,
     game_mode: AtomicU8,
     /// Waiting on the death screen.
     dead: AtomicBool,
@@ -189,6 +197,10 @@ impl Handle {
         self.game_mode.store(mode as u8, Ordering::Relaxed);
     }
 
+    pub fn is_operator(&self) -> bool {
+        self.operator.load(Ordering::Relaxed)
+    }
+
     pub fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Acquire)
     }
@@ -207,6 +219,9 @@ enum Event {
     /// Fell this many blocks and hit the ground.
     Landed(Arc<Handle>, f32),
     GameMode(Arc<Handle>, GameMode, Option<String>),
+    /// From the console, which waits for the answer.
+    Console(HubCommand, oneshot::Sender<String>),
+    ShutDown,
 }
 
 /// The registry shared by all connections.
@@ -224,7 +239,7 @@ pub struct Players {
     outbox_limit: usize,
     pub world: Arc<World>,
     pub maker: Arc<Maker>,
-    /// Names in lower case.
+    /// Those from the settings; the hub has the list that counts.
     operators: Vec<String>,
 }
 
@@ -302,7 +317,7 @@ impl Players {
             outbox_limit: OUTBOX_LIMIT,
             maker: Maker::new(world.clone()),
             world,
-            operators: operators.iter().map(|n| n.to_lowercase()).collect(),
+            operators: operators.to_vec(),
         }
     }
 
@@ -328,8 +343,19 @@ impl Players {
         }
     }
 
-    pub fn is_operator(&self, name: &str) -> bool {
-        self.operators.contains(&name.to_lowercase())
+    /// Has the hub carry out a command and waits for the answer, which is empty when
+    /// the log says it all. `None` when the server is gone. Not for async code.
+    pub fn console(&self, command: HubCommand) -> Option<String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Event::Console(command, tx));
+        rx.blocking_recv().ok()
+    }
+
+    /// Disconnects everyone, and gives them a moment to hear why.
+    pub async fn shut_down(&self) {
+        self.send(Event::ShutDown);
+        let everyone = self.slots.acquire_many(self.max as u32);
+        let _ = tokio::time::timeout(SHUT_DOWN, everyone).await;
     }
 
     /// Adds a player whose client is ready to be told about the others. `seen` is the
@@ -345,7 +371,7 @@ impl Players {
     ) -> Membership {
         let handle = Arc::new(Handle {
             entity_id,
-            operator: self.is_operator(&profile.name),
+            operator: AtomicBool::new(false),
             profile,
             version,
             game_mode: AtomicU8::new(game_mode as u8),
@@ -523,6 +549,10 @@ pub struct Hub {
     max: usize,
     /// Movement updates since the ping bars were sent.
     tracks: u32,
+    /// Names in lower case.
+    operators: Vec<String>,
+    /// Whoever still comes in is sent away.
+    closing: bool,
     /// Belongings of players who left, the latest last.
     left: VecDeque<(u128, Inventory, Vitals)>,
     /// Reused by `send_moves`: entry indices ordered by chunk.
@@ -546,6 +576,8 @@ impl Hub {
             range: p.view_distance,
             max: p.max,
             tracks: 0,
+            operators: p.operators.iter().map(|n| n.to_lowercase()).collect(),
+            closing: false,
             left: VecDeque::new(),
             order: Vec::new(),
         }
@@ -555,11 +587,14 @@ impl Hub {
         self.entries.iter().position(|e| Arc::ptr_eq(&e.handle, h))
     }
 
-    /// The index of an online player, by name.
+    /// The index of an online player, by name. Without online mode, names may differ
+    /// only in case; then the exact one counts.
     pub fn find(&self, name: &str) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|e| e.handle.name().eq_ignore_ascii_case(name))
+        let by = |same: fn(&str, &str) -> bool| {
+            let mut names = self.entries.iter().map(|e| e.handle.name());
+            names.position(|n| same(n, name))
+        };
+        by(|a, b| a == b).or_else(|| by(str::eq_ignore_ascii_case))
     }
 
     fn handle_events(&mut self) {
@@ -592,13 +627,111 @@ impl Hub {
                     }
                 }
                 Event::GameMode(h, mode, target) => {
-                    if let Some(i) = self.index_of(&h).filter(|_| h.operator) {
+                    if let Some(i) = self.index_of(&h).filter(|_| h.is_operator()) {
                         let answer = self.gamemode_command(i, mode, target.as_deref());
                         self.tell(i, &answer);
                     }
                 }
+                Event::Console(command, answer) => {
+                    let _ = answer.send(self.console(command));
+                }
+                Event::ShutDown => {
+                    self.closing = true;
+                    for e in &self.entries {
+                        e.handle.outbox.close(MSG_CLOSED);
+                    }
+                }
             }
         }
+    }
+
+    /// Carries out a command from the console. The answer is empty if it was logged.
+    fn console(&mut self, command: HubCommand) -> String {
+        let nobody = |name: &str| format!("No player called {name} is online.");
+        match command {
+            HubCommand::Op(name) => return self.set_operator(&name, true),
+            HubCommand::Deop(name) => return self.set_operator(&name, false),
+            HubCommand::GameMode(mode, name) => {
+                let Some(i) = self.find(&name) else {
+                    return nobody(&name);
+                };
+                self.set_mode(i, mode);
+                self.tell(i, &format!("Your game mode is now {}.", mode.name()));
+                let name = self.entries[i].handle.name();
+                tracing::info!("the game mode of {name} is now {}", mode.name());
+            }
+            HubCommand::Say(message) => {
+                let line = format!("[Server] {message}");
+                self.say(&text::to_component(&line));
+                tracing::info!("{line}");
+            }
+            HubCommand::List => {
+                let mut list = format!("{} of {} players online", self.entries.len(), self.max);
+                for e in &self.entries {
+                    let (h, v) = (&e.handle, e.version().data);
+                    list += &format!(
+                        "\n{} (entity {}, {} / protocol {})",
+                        h.name(),
+                        h.entity_id,
+                        v.name,
+                        v.protocol
+                    );
+                }
+                return list;
+            }
+            // The player's own task logs it.
+            HubCommand::Kick(name, reason) => match self.find(&name) {
+                Some(i) => {
+                    let reason = reason.map_or(MSG_KICKED.into(), Cow::Owned);
+                    self.entries[i].handle.outbox.close(reason);
+                }
+                None => return nobody(&name),
+            },
+        }
+        String::new()
+    }
+
+    fn set_operator(&mut self, name: &str, on: bool) -> String {
+        let lower = name.to_lowercase();
+        let at = self.operators.iter().position(|n| *n == lower);
+        match (at, on) {
+            (Some(_), true) => return format!("{name} is already an operator."),
+            (None, false) => return format!("{name} is not an operator."),
+            (None, true) => self.operators.push(lower),
+            (Some(i), false) => {
+                self.operators.swap_remove(i);
+            }
+        }
+        let (now, level) = match on {
+            true => ("now an operator", game::ENTITY_OPERATOR_0 + 2),
+            false => ("no longer an operator", game::ENTITY_OPERATOR_0),
+        };
+        for i in 0..self.entries.len() {
+            let e = &self.entries[i];
+            if !e.handle.name().eq_ignore_ascii_case(name) {
+                continue;
+            }
+            e.handle.operator.store(on, Ordering::Relaxed);
+            let (v, id) = (e.version(), e.handle.entity_id);
+            let frame = self.enc.add(|b| game::entity_event(b, v, id, level));
+            e.handle.outbox.push(frame.finish());
+            self.send_commands(i);
+            self.tell(i, &format!("You are {now}."));
+        }
+        tracing::info!("{name} is {now}");
+        String::new()
+    }
+
+    /// Tells a client which commands its player can use.
+    fn send_commands(&mut self, i: usize) {
+        let e = &self.entries[i];
+        let words: Vec<_> = commands(e.handle.is_operator())
+            .iter()
+            .map(|(name, words, _)| (*name, *words))
+            .collect();
+        let v = e.version();
+        let frame = self.enc.add(|b| pkt::commands(b, v, &words)).finish();
+        e.handle.outbox.push(frame);
     }
 
     /// Sends one packet to everyone, encoded once per protocol.
@@ -676,6 +809,11 @@ impl Hub {
     }
 
     fn join(&mut self, h: Arc<Handle>) {
+        if self.closing {
+            h.outbox.close(MSG_CLOSED);
+        }
+        let operator = self.operators.contains(&h.name().to_lowercase());
+        h.operator.store(operator, Ordering::Relaxed);
         // The same account again: the new connection wins, as in vanilla.
         let old = self
             .entries
@@ -724,6 +862,7 @@ impl Hub {
         let i = self.entries.len() - 1;
         self.catch_up(i);
         self.show_items_to(i);
+        self.send_commands(i);
         self.welcome(i);
         self.say(&text);
     }

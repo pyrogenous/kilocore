@@ -67,6 +67,7 @@ export default defineConfig({
           { text: 'Players and login', link: '/guide/login' },
           { text: 'The world', link: '/guide/world' },
           { text: 'Chat and commands', link: '/guide/chat' },
+          { text: 'Server console', link: '/guide/console' },
           { text: 'Hosting', link: '/guide/hosting' },
           { text: 'Updates', link: '/guide/updates' },
           { text: 'Troubleshooting', link: '/guide/troubleshooting' },

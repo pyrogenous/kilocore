@@ -605,3 +605,59 @@ async fn random_game_packets_never_break_the_server() {
     watcher.until_chat("<Watcher> still here").await;
     wait_for("the others left", || s.players.online() == 1).await;
 }
+
+/// The console on a real server: whoever is made an operator gets the command, a kick
+/// carries its reason, and stopping sends the rest away without a wait.
+#[tokio::test]
+async fn the_console_rules_the_server() {
+    use crate::console::HubCommand;
+    let s = serve(10).await;
+    let console = async |c: HubCommand| {
+        let p = s.players.clone();
+        let answer = tokio::task::spawn_blocking(move || p.console(c));
+        assert_eq!(answer.await.unwrap().as_deref(), Some(""));
+    };
+    let has = |d: &[u8], text: &str| d.windows(text.len()).any(|w| w == text.as_bytes());
+    let mut clients = Vec::new();
+    for (name, protocol) in [("A", 775), ("B", 776), ("C", 777)] {
+        clients.push(Client::join(s.addr, name, protocol).await);
+    }
+    wait_for("everyone", || s.players.online() == 3).await;
+    for c in &mut clients {
+        let ids = c.ids();
+        c.until("the commands", |i, d| {
+            i == ids.commands && has(d, "list") && !has(d, "gamemode")
+        })
+        .await;
+        console(HubCommand::Op(c.name.clone())).await;
+        c.until("the operator's commands", |i, d| {
+            i == ids.commands && has(d, "gamemode")
+        })
+        .await;
+        c.until_chat("You are now an operator.").await;
+        c.send_text(ids.sb_command, "gamemode survival").await;
+        c.until_chat("Your game mode is now survival.").await;
+    }
+    console(HubCommand::Say("dinner".into())).await;
+    for c in &mut clients {
+        c.until_chat("dinner").await;
+    }
+
+    let mut a = clients.remove(0);
+    console(HubCommand::Kick("a".into(), Some("be nice".into()))).await;
+    let id = a.ids().disconnect;
+    a.until("the reason", |i, d| i == id && has(d, "be nice"))
+        .await;
+    drop(a);
+
+    let players = s.players.clone();
+    let stop = tokio::spawn(async move { players.shut_down().await });
+    for mut c in clients {
+        let id = c.ids().disconnect;
+        c.until("the goodbye", |i, d| i == id && has(d, "Server closed"))
+            .await;
+    }
+    let started = Instant::now();
+    stop.await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
