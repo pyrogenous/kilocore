@@ -1,14 +1,13 @@
 //! A column of sections, from the bottom of the world to the top.
 
 use super::section::{Section, VOLUME};
-use super::{Biome, HEIGHT, MIN_Y, SECTIONS};
+use super::{Biomes, HEIGHT, MIN_Y, SECTIONS};
 use crate::data::BlockState;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chunk {
     pub sections: [Section; SECTIONS],
-    /// One per 4×4 blocks (`z << 2 | x`), the same at every height.
-    pub biomes: [Biome; 16],
+    pub biomes: [Biomes; SECTIONS],
 }
 
 /// Section and index in it of a block: `x` and `z` in the chunk, `y` in the world.
@@ -21,7 +20,7 @@ fn locate(x: usize, y: i32, z: usize) -> Option<(usize, usize)> {
 
 impl Chunk {
     /// Packs `states`, ordered by y, z, x from the bottom of the world.
-    pub fn from_states(states: &[BlockState], biomes: [Biome; 16]) -> Self {
+    pub fn from_states(states: &[BlockState], biomes: [Biomes; SECTIONS]) -> Self {
         let mut parts = states.as_chunks::<VOLUME>().0.iter();
         Self {
             sections: std::array::from_fn(|_| {
@@ -51,7 +50,9 @@ impl Chunk {
     }
 
     pub fn heap_size(&self) -> usize {
-        size_of::<Self>() + self.sections.iter().map(Section::heap_size).sum::<usize>()
+        size_of::<Self>()
+            + self.sections.iter().map(Section::heap_size).sum::<usize>()
+            + self.biomes.iter().map(Biomes::heap_size).sum::<usize>()
     }
 }
 
@@ -59,12 +60,13 @@ impl Chunk {
 mod tests {
     use super::*;
     use crate::data::block;
+    use crate::world::Biome;
 
     #[test]
     fn get_and_set_across_sections() {
         let mut c = Chunk {
             sections: [Section::AIR; SECTIONS],
-            biomes: [Biome::Plains; 16],
+            biomes: [const { Biomes::Uniform(Biome::PLAINS) }; SECTIONS],
         };
         let stone = block::STONE.state();
         for (x, y, z) in [(0, MIN_Y, 0), (15, 0, 7), (3, 319, 15), (8, -1, 8)] {

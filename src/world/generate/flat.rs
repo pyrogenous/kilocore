@@ -2,7 +2,7 @@
 
 use super::WorldGenerator;
 use crate::data::{BlockState, block};
-use crate::world::{Biome, Chunk};
+use crate::world::{Biome, Biomes, Chunk, SECTIONS};
 
 pub struct Flat;
 
@@ -13,7 +13,10 @@ impl WorldGenerator for Flat {
         for (layer, b) in states.chunks_mut(256).zip(layers) {
             layer.fill(b.state());
         }
-        Chunk::from_states(&states, [Biome::Plains; 16])
+        Chunk::from_states(
+            &states,
+            [const { Biomes::Uniform(Biome::PLAINS) }; SECTIONS],
+        )
     }
 
     fn same_everywhere(&self) -> bool {

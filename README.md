@@ -21,7 +21,7 @@ A Minecraft: Java Edition server written from scratch in Rust, built to use as l
 [Demo](https://github.com/user-attachments/assets/0a641750-d450-4724-9191-11c6fecc20be)
 
 > [!IMPORTANT]
-> Kilocore is at the fifth milestone (**M5**). Players on Minecraft 26.1 to 26.3 can explore a generated world together, build, collect items and survive hunger and falls. There is no crafting, no containers, no mobs and no combat yet, and nothing is saved: saving is M6.
+> Kilocore is at the sixth milestone (**M6**). Players on Minecraft 26.1 to 26.3 can explore the world of a seed together, build, collect items and survive hunger and falls, and everything is saved. There are no structures, no crafting, no containers, no mobs and no combat yet.
 
 ## Quick start
 
@@ -110,11 +110,13 @@ timeout_ms = 30000            # login and configuration must finish within this
 disconnect_message = "&eThis server needs Minecraft 26.1 or newer to join the world."  # for 1.20.5 to 1.21.11
 
 [world]
-generator = "noise"           # natural terrain, or "flat"
-seed = 0                      # a new file gets a random one
+generator = "noise"           # the terrain of Minecraft 26.3, or "flat"; for new worlds
+seed = 0                      # a number or a text; a new file gets a random number
+folder = "world"              # relative to server.toml
+save_interval_minutes = 5     # also saved when the server stops
 operators = []                # names of players who may use /gamemode
 view_distance = 6             # chunks sent around the player in each direction (2 to 32)
-game_mode = "creative"        # survival, creative, adventure or spectator
+game_mode = "creative"        # for new players: survival, creative, adventure or spectator
 keep_alive_interval_ms = 10000
 keep_alive_timeout_ms = 30000 # a client that does not answer within this is disconnected
 
@@ -149,9 +151,11 @@ Clients from 1.20.5 (protocol 766) onward can log in; older ones get an "Outdate
 
 ### World and survival
 
-`generator = "noise"` makes terrain from the seed: 19 biomes, caves, ores, trees and seas, by a small generator of our own (not vanilla's shapes, no structures). `"flat"` is bedrock, two dirt and grass. Blocks nobody changed are not kept: only their compressed packets are, up to 16 MiB, and a changed chunk owns copies of the 16×16×16 sections that differ.
+`generator = "noise"` makes the overworld of Minecraft 26.3 from the seed: terrain, biomes, caves, ores, trees and plants, but no structures yet. Compared with 163 chunks of the official game, terrain and caves are identical in all of them and everything that grows in 161. Where neighbouring chunks overlap, the result depends on the order they are made in, in the official game too ([details](https://docs.kilomc.org/guide/world#how-close-it-is-to-the-official-game)). `"flat"` is bedrock, two dirt and grass. Chunks nobody changed are kept up to 16 MiB and made again after that; a changed chunk owns copies of the 16×16×16 sections that differ.
 
-Blocks break with vanilla's timing, tools and drops, and take vanilla's shape when placed; reach, space, game mode and digging time are checked. Players have an inventory, health and hunger, and die of falls, drowning, lava, cactus, starvation and the void. Everything is kept in memory only, and an item keeps its count and damage but no other component. Operators (by name, so only trust them with `online_mode = true`) change modes with `/gamemode <mode> [player]`.
+Worlds are saved in vanilla's format (26.3, Anvil region files): only changed chunks, players, dropped items and operators. Normal and superflat worlds from 26.3 can be opened, and the other way round. Data Kilocore does not know, such as chest contents and entities, stays in the chunk files.
+
+Blocks break with vanilla's timing, tools and drops, and take vanilla's shape when placed; reach, space, game mode and digging time are checked. Players have an inventory, health and hunger, and die of falls, drowning, lava, cactus, starvation and the void. An item keeps its count and damage but no other component. Operators (by name, so only trust them with `online_mode = true`) change modes with `/gamemode <mode> [player]`.
 
 ### Players and chat
 
@@ -182,21 +186,21 @@ Measured with the included benchmark suite on Windows 11 (Intel hybrid CPU, serv
 
 | Metric | Result |
 |---|---|
-| Startup to first status response | ~30 ms (median) |
+| Startup to first status response | ~18 ms (median) |
 | Memory (RSS) when idle | ~6.3 MiB |
-| New connections, handshake + status + ping | ~4,200/s at 75% of one core |
+| New connections, handshake + status + ping | ~3,900/s at 84% of one core |
 
 With simulated players who all stand within sight of each other, move all the time and chat every 10 seconds (generated world, offline mode, no encryption):
 
 | Players | CPU, one core | Peak memory (RSS) | Sent to players | Chat delay, median / p99 |
 |---|---|---|---|---|
-| 50 | 2.5% | 11.9 MiB | 39,000 packets/s | 0.8 / 2.3 ms |
-| 100 | 6.0% | 13.4 MiB | 158,000 packets/s | 1.3 / 4.1 ms |
-| 200 | 15% | 18.9 MiB | 633,000 packets/s | 3.7 / 10 ms |
-| 500 | 55% | 36.5 MiB | 3.9 million packets/s | 16 / 34 ms |
-| 1,000 | 88% | 67.7 MiB | 12.5 million packets/s | 87 / 166 ms |
+| 50 | 7.9% | 43.9 MiB | 39,000 packets/s | 0.7 / 4.9 ms |
+| 100 | 9.1% | 46.6 MiB | 158,000 packets/s | 1.5 / 22 ms |
+| 200 | 11% | 52.2 MiB | 630,000 packets/s | 3.2 / 8.1 ms |
+| 500 | 42% | 70.2 MiB | 3.9 million packets/s | 13 / 29 ms |
+| 1,000 | 96% | 119 MiB | 15.9 million packets/s | 67 / 132 ms |
 
-A crowd costs the square of its size, because everyone sees everyone: 1,000 players in one spot are too many for a single core, and movement drops from 10 to about 7 updates a second.
+A crowd costs the square of its size, because everyone sees everyone: 1,000 players in one spot are about the limit of a single core. Most of the memory is for making new land: on a flat world, 200 players need 16 MiB.
 
 Run the benchmarks yourself:
 
@@ -220,9 +224,9 @@ On hybrid CPUs the server is pinned to one performance core and the load generat
 | M2 | Login | Login start, online-mode authentication, encryption (AES/CFB8), compression, configuration phase | ✅ Done |
 | M3 | World | Registry data, finish configuration, join game, chunk generation and sending, player movement, keep-alive | ✅ Done |
 | M4 | Many players | Player list, entity tracking, chat, broadcasts, scaling to many concurrent players at low CPU | ✅ Done |
-| M5 | Playable core | Block and item registries, terrain generator, mutable chunks, breaking and placing, inventory, items, health and hunger, `/gamemode` | ✅ Done |
-| M6 | Persistence | Saving and loading worlds and player data | ⏳ Next |
-| Later | Vanilla systems | Crafting and containers, fluids and gravity, day and night, combat, mobs, redstone | Planned |
+| M5 | Playable core | Block and item registries, terrain, mutable chunks, breaking and placing, inventory, items, health and hunger, `/gamemode` | ✅ Done |
+| M6 | Persistence | Saving and loading worlds and player data in vanilla's format, the terrain of vanilla 26.3 from the same seed | ✅ Done |
+| Later | Vanilla systems | Structures, crafting and containers, fluids and gravity, day and night, combat, mobs, redstone | Planned |
 
 ## Goals
 

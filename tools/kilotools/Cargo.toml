@@ -13,7 +13,9 @@ clap = { version = "4.6.10", features = ["derive"] }
 eframe = "0.38.1"
 png = "0.18.1"
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+miniz_oxide = "0.9.1"
+# Exact numbers: they end up in the data of world generation.
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 sha2 = "0.11.3"
 sysinfo = "0.40.5"
 tokio = { version = "1.55.1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time"] }

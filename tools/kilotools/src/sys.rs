@@ -163,7 +163,15 @@ pub fn time_wait(port: u16) -> Option<usize> {
 }
 
 /// Facts about this machine for the report.
-pub fn machine_info() -> anyhow::Result<Vec<(String, String)>> {
+#[derive(serde::Serialize)]
+pub struct Machine {
+    pub os: String,
+    pub cpu: String,
+    pub cores: String,
+    pub ram: String,
+}
+
+pub fn machine_info() -> anyhow::Result<Machine> {
     let mut sys = sysinfo::System::new()?;
     sys.refresh_memory();
     sys.refresh_cpu_all();
@@ -181,24 +189,12 @@ pub fn machine_info() -> anyhow::Result<Vec<(String, String)>> {
     };
     let cpu = sys.cpus().first().map(|c| c.brand().trim().to_owned());
     let os = sysinfo::System::long_os_version().ok();
-    Ok(vec![
-        (
-            "OS".into(),
-            os.unwrap_or_else(|| std::env::consts::OS.into()),
-        ),
-        (
-            "CPU".into(),
-            cpu.unwrap_or_else(|| std::env::consts::ARCH.into()),
-        ),
-        (
-            "Cores".into(),
-            format!("{} physical / {logical} logical ({layout})", cores.len()),
-        ),
-        (
-            "RAM".into(),
-            format!("{:.1} GiB", sys.total_memory() as f64 / (1u64 << 30) as f64),
-        ),
-    ])
+    Ok(Machine {
+        os: os.unwrap_or_else(|| std::env::consts::OS.into()),
+        cpu: cpu.unwrap_or_else(|| std::env::consts::ARCH.into()),
+        cores: format!("{} physical / {logical} logical ({layout})", cores.len()),
+        ram: format!("{:.1} GiB", sys.total_memory() as f64 / (1u64 << 30) as f64),
+    })
 }
 
 #[cfg(test)]

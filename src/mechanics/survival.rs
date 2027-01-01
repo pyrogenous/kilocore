@@ -64,10 +64,10 @@ pub struct Vitals {
     pub health: f32,
     pub food: u8,
     pub saturation: f32,
-    exhaustion: f32,
+    pub exhaustion: f32,
     /// Ticks towards the next healing or starving.
-    timer: u32,
-    breath: i16,
+    pub timer: u32,
+    pub breath: i16,
     pub dead: bool,
     /// Health, food and "has saturation" as the client knows them.
     sent: Option<(f32, u8, bool)>,
@@ -134,11 +134,6 @@ impl Vitals {
         self.health = (self.health + amount).min(MAX_HEALTH);
         self.exhaust(6.0 * amount);
         0.0
-    }
-
-    /// Worth keeping for when the player comes back.
-    pub fn is_worse_than_new(&self) -> bool {
-        self.health < MAX_HEALTH || self.food < MAX_FOOD
     }
 
     /// Makes [`Self::changed`] report everything again.

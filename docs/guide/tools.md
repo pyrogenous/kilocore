@@ -37,7 +37,7 @@ cargo run --release -- ping play.example.com 25565
 
 ## Protocol data
 
-Each supported Minecraft version needs a table of message, block and item numbers. This command reads them from the game installed on your computer and writes them to `src/net/versions`. For the newest version it also writes `src/data/tables.rs`, which says what every block and item is like:
+Each supported Minecraft version needs a table of message, block and item numbers. This command reads them from the game installed on your computer and writes them to `src/net/versions`. For the newest version it also writes `src/data/tables.rs`, which says what every block and item is like, and `src/world/generate/vanilla/overworld.bin`, the numbers that describe the land:
 
 ```sh
 cargo run --release -- datagen 26.3

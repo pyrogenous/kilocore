@@ -12,14 +12,14 @@ mod stats;
 use crate::builder;
 use crate::sys;
 use crate::task::Ctx;
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum What {
-    /// Startup and load
+    /// Startup, load and players
     All,
     Startup,
     /// Server-list pings
@@ -157,6 +157,9 @@ pub struct Options {
     /// Report path (default: bench/reports/<timestamp>-<kind>.pdf)
     #[arg(long)]
     pub out: Option<PathBuf>,
+    /// Also add the report to the benchmarks page: the folder of the website's source
+    #[arg(long)]
+    pub publish: Option<PathBuf>,
 }
 
 fn default_threads() -> usize {
@@ -209,6 +212,14 @@ pub fn run(root: &Path, o: &Options, ctx: &Ctx) -> Result<PathBuf> {
     }
     let mut o = o.clone();
     let custom = o.cmd.as_deref().is_some_and(|c| !c.trim().is_empty());
+    if let Some(site) = &o.publish {
+        if o.what != What::All || o.mode == Mode::Compare || custom {
+            bail!("only a full benchmark of Kilocore can be published");
+        }
+        if !site.join("vite.config.js").exists() {
+            bail!("{} is not the source of the website", site.display());
+        }
+    }
     if !o.no_build && !custom && o.pid.is_none() && o.binary.is_none() {
         o.binary = Some(builder::run(root, &builder::Options::default(), ctx)?);
     }
@@ -222,7 +233,7 @@ pub fn run(root: &Path, o: &Options, ctx: &Ctx) -> Result<PathBuf> {
     if matches!(o.what, What::All | What::Load) {
         load_results = load::run_all(root, &o, ctx)?;
     }
-    if o.what == What::Players {
+    if matches!(o.what, What::All | What::Players) {
         player_results = players::run_all(root, &o, ctx)?;
     }
 
@@ -243,39 +254,36 @@ pub fn run(root: &Path, o: &Options, ctx: &Ctx) -> Result<PathBuf> {
         (None, None, Some(p)) => (&p.server, &p.command),
         (None, None, None) => bail!("nothing to measure"),
     };
-    let mut info = vec![
-        ("Server".to_owned(), server.clone()),
-        ("Command".to_owned(), command.clone()),
-        ("Git".to_owned(), git_revision(root)),
+    let version = (!custom && o.pid.is_none())
+        .then(|| {
+            let program = o.binary.clone().unwrap_or_else(|| {
+                root.join("target/release")
+                    .join(format!("kilocore{}", std::env::consts::EXE_SUFFIX))
+            });
+            server::Spec::version(&program)
+        })
+        .flatten();
+    let revision = git_revision(root);
+    let machine = sys::machine_info()?;
+    let info = [
+        ("Server", server.clone()),
+        (
+            "KC version",
+            match &version {
+                Some(v) => format!("{v} (commit {revision})"),
+                None => "-".into(),
+            },
+        ),
+        ("Startup command", command.clone()),
+        ("OS", machine.os.clone()),
+        (
+            "CPU (and cores)",
+            format!("{}, {}", machine.cpu, machine.cores),
+        ),
+        ("RAM", machine.ram.clone()),
     ];
-    info.extend(sys::machine_info()?);
-    let mut parts = Vec::new();
-    if startup_results.is_some() {
-        parts.push(format!("{} cold starts", o.runs.max(1)));
-    }
-    if !load_results.is_empty() {
-        parts.push(format!(
-            "{} s load ({}) @ {} clients",
-            o.duration,
-            o.mode.name(),
-            o.concurrency.max(1)
-        ));
-    }
-    if !player_results.is_empty() {
-        let counts: Vec<String> = o.players.iter().map(usize::to_string).collect();
-        parts.push(format!(
-            "{} players, {} s each",
-            counts.join(", "),
-            o.duration
-        ));
-    }
     let mut pdf = pdf::Pdf::default();
-    pdf::title_page(
-        &mut pdf,
-        "kilocore performance report",
-        &parts.join(", "),
-        &info,
-    );
+    pdf::title_page(&mut pdf, &info);
     if let Some(s) = &startup_results {
         startup::render(s, &mut pdf);
     }
@@ -296,6 +304,32 @@ pub fn run(root: &Path, o: &Options, ctx: &Ctx) -> Result<PathBuf> {
         serde_json::to_string_pretty(&json)?,
     )?;
     ctx.log(format!("report: {}", path.display()));
+    if let Some(site) = &o.publish {
+        let now = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let version = version.context("the server did not say its version")?;
+        let dir = site.join("benchmarks").join(format!("{now}-{version}"));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::copy(&path, dir.join("report.pdf"))?;
+        let summary = serde_json::json!({
+            "date": now,
+            "version": version,
+            "commit": revision,
+            "server": server,
+            "command": command,
+            "machine": machine,
+            "startup": startup_results.as_ref().map(startup::Results::key_figures),
+            "load": load_results.first().map(load::Results::key_figures),
+            "players": player_results
+                .iter()
+                .map(players::Results::key_figures)
+                .collect::<Vec<_>>(),
+        });
+        std::fs::write(
+            dir.join("report.json"),
+            serde_json::to_string_pretty(&summary)? + "\n",
+        )?;
+        ctx.log(format!("published to: {}", dir.display()));
+    }
     Ok(path)
 }
 
@@ -312,8 +346,15 @@ fn git_revision(root: &Path) -> String {
     };
     match git(&["rev-parse", "--short", "HEAD"]) {
         Some(rev) => {
-            let clean = git(&["status", "--porcelain"]).is_none_or(|s| s.is_empty());
-            rev + if clean { "" } else { " (dirty)" }
+            // Changes elsewhere, such as in this tool, do not change the server.
+            let server = ["src", "Cargo.toml", "Cargo.lock", "build.rs"];
+            let status = [&["status", "--porcelain", "--"], &server[..]].concat();
+            let clean = git(&status).is_none_or(|s| s.is_empty());
+            rev + if clean {
+                ""
+            } else {
+                ", with uncommitted changes"
+            }
         }
         None => "n/a".into(),
     }

@@ -9,8 +9,8 @@
 //! into [`Bytes`]; recipients get references to it.
 
 use crate::console::HubCommand;
-use crate::entities::{Items, chunk_of};
-use crate::inventory::{Inventory, ItemStack};
+use crate::entities::{Items, SavedItem, chunk_of};
+use crate::inventory::ItemStack;
 use crate::mechanics::{State, Vitals};
 use crate::net::buf::Body;
 use crate::net::conn;
@@ -20,12 +20,14 @@ use crate::net::nbt;
 use crate::net::play::{self as pkt, GameMode, Pose};
 use crate::net::versions::{self, Version};
 use crate::play::commands;
+use crate::save::PlayerData;
 use crate::text;
 use crate::world::{BlockPos, ChunkPos, Maker, World};
 use bytes::Bytes;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -37,12 +39,17 @@ const TICK: Duration = Duration::from_millis(50);
 /// Movement is sent every second tick, as vanilla does for players. Clients
 /// interpolate between updates.
 const TRACK_TICKS: u32 = 2;
+/// How often to look which chunks are in use.
+const KEEP_TICKS: u32 = 10;
+/// How often to forget what the world only needed to make new land (10 s).
+const FORGET_TICKS: u32 = 200;
+/// How far from a player blocks are in use: what they can reach, and how far they get
+/// until the next look.
+const REACH: f64 = 12.0;
 /// Movement updates between two of the ping bars in the player list (30 s).
 const LATENCY_TRACKS: u32 = 300;
 /// Actions of one player that may wait for the hub before their task pauses.
 const MAX_PENDING: u32 = 256;
-/// Players whose belongings are kept after they left, until the server stops.
-const KEEP_LEFT: usize = 256;
 /// Bytes that may wait for one client before it counts as too slow. The bytes are
 /// shared with every other recipient, so slow clients do not add up.
 const OUTBOX_LIMIT: usize = 512 * 1024;
@@ -211,7 +218,11 @@ impl Handle {
 }
 
 enum Event {
-    Join(Arc<Handle>),
+    /// With what was saved of the player, if they have been here before.
+    Join(Arc<Handle>, Option<Box<PlayerData>>),
+    /// Before a player comes in: if the same account is still here, it goes, so that
+    /// what it has is known to [`crate::save`].
+    Expect(u128, oneshot::Sender<()>),
     Leave(Arc<Handle>),
     Chat(Arc<Handle>, String),
     List(Arc<Handle>),
@@ -221,7 +232,16 @@ enum Event {
     GameMode(Arc<Handle>, GameMode, Option<String>),
     /// From the console, which waits for the answer.
     Console(HubCommand, oneshot::Sender<String>),
+    Save(oneshot::Sender<Snapshot>),
     ShutDown,
+}
+
+/// What the hub has to add to what is saved.
+struct Snapshot {
+    items: Vec<SavedItem>,
+    operators: Vec<String>,
+    /// Since the last one.
+    ticks: u32,
 }
 
 /// The registry shared by all connections.
@@ -230,6 +250,7 @@ pub struct Players {
     /// One permit per player from login until they are gone.
     slots: Arc<Semaphore>,
     online: AtomicUsize,
+    running: AtomicBool,
     next_id: AtomicI32,
     /// For the hub. Bounded by `max`, the chat rate limit and [`MAX_PENDING`].
     inbox: Mutex<Vec<Event>>,
@@ -241,6 +262,8 @@ pub struct Players {
     pub maker: Arc<Maker>,
     /// Those from the settings; the hub has the list that counts.
     operators: Vec<String>,
+    /// Held while the world is saved.
+    saving: Mutex<()>,
 }
 
 /// A player's place in the world. Dropping it, however the connection ended, takes
@@ -309,6 +332,7 @@ impl Players {
             max,
             slots: Arc::new(Semaphore::new(max)),
             online: AtomicUsize::new(0),
+            running: AtomicBool::new(false),
             next_id: AtomicI32::new(0),
             inbox: Mutex::default(),
             wake: Notify::new(),
@@ -318,6 +342,7 @@ impl Players {
             maker: Maker::new(world.clone()),
             world,
             operators: operators.to_vec(),
+            saving: Mutex::default(),
         }
     }
 
@@ -358,8 +383,43 @@ impl Players {
         let _ = tokio::time::timeout(SHUT_DOWN, everyone).await;
     }
 
+    /// What was saved of a player. Someone with the same account who is still here has
+    /// to go first.
+    pub async fn returning(&self, uuid: u128) -> Option<Box<PlayerData>> {
+        // Nobody can be online before the game runs.
+        if self.running.load(Ordering::Relaxed) {
+            let (tx, rx) = oneshot::channel();
+            self.send(Event::Expect(uuid, tx));
+            let _ = rx.await;
+        }
+        let world = self.world.clone();
+        let load = tokio::task::spawn_blocking(move || world.save().player(uuid));
+        load.await.ok()?.map(Box::new)
+    }
+
+    /// Saves everything that changed and returns the number of chunks. Not for async
+    /// code.
+    pub fn save(&self) -> io::Result<usize> {
+        let _one_at_a_time = lock(&self.saving);
+        let save = self.world.save();
+        if !save.on_disk() {
+            return Ok(0);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(Event::Save(tx));
+        let gone = |_| io::Error::other("the game has stopped");
+        let snapshot = rx.blocking_recv().map_err(gone)?;
+        let chunks = self.world.save_chunks()?;
+        save.save_players()?;
+        save.save_items(&snapshot.items)?;
+        save.save_operators(&snapshot.operators)?;
+        save.touch(snapshot.ticks)?;
+        Ok(chunks)
+    }
+
     /// Adds a player whose client is ready to be told about the others. `seen` is the
     /// world's revision before the first chunk was sent.
+    #[allow(clippy::too_many_arguments)]
     pub fn join(
         self: &Arc<Self>,
         entity_id: i32,
@@ -368,6 +428,7 @@ impl Players {
         game_mode: GameMode,
         pose: Pose,
         seen: u64,
+        saved: Option<Box<PlayerData>>,
     ) -> Membership {
         let handle = Arc::new(Handle {
             entity_id,
@@ -383,7 +444,7 @@ impl Players {
             outbox: Outbox::new(self.outbox_limit),
         });
         self.online.fetch_add(1, Ordering::Relaxed);
-        self.send(Event::Join(handle.clone()));
+        self.send(Event::Join(handle.clone(), saved));
         Membership {
             players: self.clone(),
             handle,
@@ -398,6 +459,7 @@ impl Players {
     /// Runs the hub. Without players it sleeps until the first one joins.
     pub async fn run(self: Arc<Self>) {
         let mut hub = Hub::new(&self);
+        self.running.store(true, Ordering::Relaxed);
         let mut ticker = tokio::time::interval(TICK);
         // Timers on Windows are up to 16 ms late. Keeping to the original schedule makes
         // up for that; a delay after each late tick would slow the game down.
@@ -512,6 +574,25 @@ impl Entry {
         })
     }
 
+    /// What to keep of the player.
+    fn saved(&self) -> PlayerData {
+        let mut inventory = self.state.inventory.clone();
+        inventory.close();
+        let (pose, dead) = (self.handle.pose(), self.state.vitals.dead);
+        PlayerData {
+            // The dead come back where everyone starts.
+            pos: (!dead).then(|| pose.position()),
+            rot: [pose.yaw, pose.pitch].map(|a| a as i8 as f32 * (360.0 / 256.0)),
+            mode: self.state.mode,
+            inventory,
+            vitals: if dead {
+                Vitals::default()
+            } else {
+                self.state.vitals.clone()
+            },
+        }
+    }
+
     /// The packets that show this player to someone, at the pose everyone else knows.
     fn spawn(&self, v: &Version, enc: &mut Encoder) -> Bytes {
         let h = &self.handle;
@@ -551,16 +632,25 @@ pub struct Hub {
     tracks: u32,
     /// Names in lower case.
     operators: Vec<String>,
+    /// Those of them that the console added; they are saved.
+    added_operators: Vec<String>,
     /// Whoever still comes in is sent away.
     closing: bool,
-    /// Belongings of players who left, the latest last.
-    left: VecDeque<(u128, Inventory, Vitals)>,
+    /// `ticks` when the world was last saved.
+    saved_ticks: u32,
     /// Reused by `send_moves`: entry indices ordered by chunk.
     order: Vec<usize>,
 }
 
 impl Hub {
     fn new(p: &Arc<Players>) -> Self {
+        let added_operators = p.world.save().operators();
+        let mut items = Items::default();
+        for item in p.world.save().items() {
+            items.restore(p.next_entity_id(), item);
+        }
+        let mut operators: Vec<_> = p.operators.iter().map(|n| n.to_lowercase()).collect();
+        operators.extend_from_slice(&added_operators);
         Self {
             entries: Vec::new(),
             enc: Encoder {
@@ -569,16 +659,17 @@ impl Hub {
                 compression: p.compression,
             },
             world: p.world.clone(),
-            items: Items::default(),
+            items,
             rng: Rng(0x2545_f491),
             ticks: 0,
             players: p.clone(),
             range: p.view_distance,
             max: p.max,
             tracks: 0,
-            operators: p.operators.iter().map(|n| n.to_lowercase()).collect(),
+            operators,
+            added_operators,
             closing: false,
-            left: VecDeque::new(),
+            saved_ticks: 0,
             order: Vec::new(),
         }
     }
@@ -603,7 +694,22 @@ impl Hub {
         let mut last = None;
         for e in events {
             match e {
-                Event::Join(h) => self.join(h),
+                Event::Join(h, saved) => self.join(h, saved),
+                Event::Expect(uuid, ready) => {
+                    self.replace(uuid);
+                    let _ = ready.send(());
+                }
+                Event::Save(answer) => {
+                    for e in &self.entries {
+                        self.world.save().keep_player(e.handle.uuid(), e.saved());
+                    }
+                    let _ = answer.send(Snapshot {
+                        items: self.items.saved(),
+                        operators: self.added_operators.clone(),
+                        ticks: self.ticks.wrapping_sub(self.saved_ticks),
+                    });
+                    self.saved_ticks = self.ticks;
+                }
                 Event::Leave(h) => self.leave(&h),
                 Event::Chat(from, message) => {
                     tracing::info!("<{}> {message}", from.profile.name);
@@ -697,9 +803,13 @@ impl Hub {
         match (at, on) {
             (Some(_), true) => return format!("{name} is already an operator."),
             (None, false) => return format!("{name} is not an operator."),
-            (None, true) => self.operators.push(lower),
-            (Some(i), false) => {
-                self.operators.swap_remove(i);
+            (None, true) => {
+                self.added_operators.push(lower.clone());
+                self.operators.push(lower);
+            }
+            (Some(_), false) => {
+                self.operators.retain(|n| *n != lower);
+                self.added_operators.retain(|n| *n != lower);
             }
         }
         let (now, level) = match on {
@@ -719,6 +829,12 @@ impl Hub {
             self.tell(i, &format!("You are {now}."));
         }
         tracing::info!("{name} is {now}");
+        let in_settings = |n: &String| n.eq_ignore_ascii_case(name);
+        if !on && self.players.operators.iter().any(in_settings) {
+            return format!(
+                "{name} is in the settings and will be an operator again after a restart."
+            );
+        }
         String::new()
     }
 
@@ -808,29 +924,33 @@ impl Hub {
         near(a, b, self.range)
     }
 
-    fn join(&mut self, h: Arc<Handle>) {
+    /// The same account again: the new connection wins, as in vanilla. Returns whether
+    /// someone had to go.
+    fn replace(&mut self, uuid: u128) -> bool {
+        let same = |e: &&Entry| e.handle.profile.uuid == uuid;
+        let Some(old) = self.entries.iter().find(same).map(|e| e.handle.clone()) else {
+            return false;
+        };
+        old.outbox.close(MSG_DUPLICATE);
+        self.leave(&old);
+        true
+    }
+
+    fn join(&mut self, h: Arc<Handle>, mut saved: Option<Box<PlayerData>>) {
         if self.closing {
             h.outbox.close(MSG_CLOSED);
         }
         let operator = self.operators.contains(&h.name().to_lowercase());
         h.operator.store(operator, Ordering::Relaxed);
-        // The same account again: the new connection wins, as in vanilla.
-        let old = self
-            .entries
-            .iter()
-            .find(|e| e.handle.profile.uuid == h.profile.uuid)
-            .map(|e| e.handle.clone());
-        if let Some(old) = old {
-            old.outbox.close(MSG_DUPLICATE);
-            self.leave(&old);
+        if self.replace(h.uuid()) {
+            // Two came in at the same moment: what the first has counts.
+            saved = self.world.save().player(h.uuid()).map(Box::new);
         }
 
         let pose = h.pose();
         let mut state = State::new(h.game_mode());
-        if let Some(i) = self.left.iter().position(|l| l.0 == h.uuid())
-            && let Some((_, inventory, vitals)) = self.left.remove(i)
-        {
-            (state.inventory, state.vitals) = (inventory, vitals);
+        if let Some(saved) = saved {
+            (state.inventory, state.vitals) = (saved.inventory, saved.vitals);
         }
         let mut new = Entry {
             handle: h,
@@ -945,22 +1065,8 @@ impl Hub {
         let Some(i) = self.index_of(h) else {
             return;
         };
-        let mut gone = self.entries.swap_remove(i);
-        gone.state.inventory.close();
-        let State {
-            inventory, vitals, ..
-        } = gone.state;
-        if inventory != Inventory::default() || vitals.is_worse_than_new() {
-            if self.left.len() == KEEP_LEFT {
-                self.left.pop_front();
-            }
-            let vitals = if vitals.dead {
-                Vitals::default()
-            } else {
-                vitals
-            };
-            self.left.push_back((h.uuid(), inventory, vitals));
-        }
+        let gone = self.entries.swap_remove(i);
+        self.world.save().keep_player(h.uuid(), gone.saved());
         let (id, uuid) = (h.entity_id, h.profile.uuid);
         // Removing an entity a client does not have is harmless.
         self.broadcast(|enc, v| {
@@ -1009,6 +1115,37 @@ impl Hub {
         }
         if self.ticks.is_multiple_of(TRACK_TICKS) {
             self.track();
+        }
+        if self.ticks.is_multiple_of(KEEP_TICKS) {
+            self.keep_chunks();
+        }
+        if self.ticks.is_multiple_of(FORGET_TICKS) {
+            self.world.forget_old();
+        }
+    }
+
+    /// Has the blocks ready that players can reach and items lie on, so that nothing in
+    /// a tick waits for a chunk.
+    fn keep_chunks(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let players = self.entries.iter().map(|e| {
+            let pos = e.known.pos.map(|v| v as f64 / 4096.0);
+            (pos, REACH)
+        });
+        let items = self.items.moving().map(|pos| (pos, 1.0));
+        let chunks = players.chain(items).flat_map(|(pos, reach)| {
+            let corner = move |x: f64, z: f64| chunk_of([pos[0] + x, pos[1], pos[2] + z]);
+            [
+                corner(-reach, -reach),
+                corner(reach, -reach),
+                corner(-reach, reach),
+                corner(reach, reach),
+            ]
+        });
+        for missing in self.world.keep(chunks.collect()) {
+            self.players.maker.load(missing);
         }
     }
 

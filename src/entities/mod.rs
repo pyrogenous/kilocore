@@ -6,7 +6,7 @@
 
 mod items;
 
-pub use items::{Items, chunk_of};
+pub use items::{Items, SavedItem, chunk_of};
 
 use crate::world::{BlockPos, World};
 

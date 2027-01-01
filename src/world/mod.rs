@@ -1,32 +1,36 @@
 //! The world: chunks made on demand by a [`WorldGenerator`] and changed by players.
 //!
-//! Nothing is kept that can be made again. A chunk nobody changed exists only as the
-//! encoded packet its viewers got, in a cache of limited size; its blocks come back
-//! from the generator when something needs them. A changed chunk owns copies of the
-//! sections that differ and stays in memory.
+//! Nothing is kept for long that can be made again. Chunks nobody changed, their blocks
+//! and the encoded packets their viewers got, are in a cache of limited size; they come
+//! back from the generator when something needs them. A changed chunk owns copies of the
+//! sections that differ and stays in memory until it is saved; then it comes back from
+//! there ([`crate::save`]).
 //!
-//! Saving to disk will read and write the changed chunks of [`Store`]; fluids, falling
-//! blocks and redstone will schedule their ticks next to it.
+//! Fluids, falling blocks and redstone will schedule their ticks next to [`Store`].
 
+mod biome;
 mod chunk;
 pub mod generate;
 mod light;
 mod maker;
 mod section;
 
+pub use biome::{Biome, Biomes};
 pub use chunk::Chunk;
 pub use light::Light;
 pub use maker::Maker;
-pub use section::{Section, longs};
+pub use section::{Section, longs, pack_longs};
 
 use crate::config;
 use crate::data::BlockState;
 use crate::net::chunk::{self as wire, SharedChunk};
 use crate::net::versions::{self, Version};
+use crate::save::{Save, Terrain};
 use bytes::Bytes;
 use generate::WorldGenerator;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Overworld build limits.
@@ -38,54 +42,6 @@ pub const SEA_LEVEL: i32 = 63;
 
 /// Memory for chunks that could be made again. A view distance of 10 fits.
 const CACHE_LIMIT: usize = 16 * 1024 * 1024;
-
-/// Biomes the generators use, as the server stores them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Biome {
-    Plains,
-    Forest,
-    BirchForest,
-    DarkForest,
-    Taiga,
-    SnowyTaiga,
-    SnowyPlains,
-    Savanna,
-    Desert,
-    Beach,
-    SnowyBeach,
-    River,
-    FrozenRiver,
-    Ocean,
-    ColdOcean,
-    WarmOcean,
-    WindsweptHills,
-    StonyPeaks,
-    SnowySlopes,
-}
-
-impl Biome {
-    pub const ALL: [(Biome, &str); 19] = [
-        (Biome::Plains, "minecraft:plains"),
-        (Biome::Forest, "minecraft:forest"),
-        (Biome::BirchForest, "minecraft:birch_forest"),
-        (Biome::DarkForest, "minecraft:dark_forest"),
-        (Biome::Taiga, "minecraft:taiga"),
-        (Biome::SnowyTaiga, "minecraft:snowy_taiga"),
-        (Biome::SnowyPlains, "minecraft:snowy_plains"),
-        (Biome::Savanna, "minecraft:savanna"),
-        (Biome::Desert, "minecraft:desert"),
-        (Biome::Beach, "minecraft:beach"),
-        (Biome::SnowyBeach, "minecraft:snowy_beach"),
-        (Biome::River, "minecraft:river"),
-        (Biome::FrozenRiver, "minecraft:frozen_river"),
-        (Biome::Ocean, "minecraft:ocean"),
-        (Biome::ColdOcean, "minecraft:cold_ocean"),
-        (Biome::WarmOcean, "minecraft:warm_ocean"),
-        (Biome::WindsweptHills, "minecraft:windswept_hills"),
-        (Biome::StonyPeaks, "minecraft:stony_peaks"),
-        (Biome::SnowySlopes, "minecraft:snowy_slopes"),
-    ];
-}
 
 /// A block's position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -193,8 +149,10 @@ struct Slot {
     /// The framed chunk packet per protocol.
     frames: [Option<Bytes>; versions::COUNT],
     used: u32,
-    /// The revision of the last change, 0 if it is as generated.
+    /// The revision of the last change, 0 if there was none since it was loaded.
     changed: u64,
+    /// The last change that is on disk.
+    saved: u64,
 }
 
 impl Slot {
@@ -211,6 +169,10 @@ struct Store {
     bytes: usize,
     clock: u32,
     revision: u64,
+    /// The latest change of a chunk that was saved and forgotten.
+    forgotten: u64,
+    /// Chunks whose blocks are in use, in order: see [`World::keep`].
+    kept: Vec<ChunkPos>,
 }
 
 impl Store {
@@ -236,7 +198,7 @@ impl Store {
     }
 
     /// Forgets the longest unused data that can be made again until `limit` bytes are
-    /// left, or nothing but changed chunks.
+    /// left, or nothing but chunks with changes that are not saved.
     fn shrink(&mut self, limit: usize) {
         let mut order: Vec<_> = self.slots.iter().map(|(p, s)| (s.used, *p)).collect();
         order.sort_unstable();
@@ -247,8 +209,12 @@ impl Store {
             let Some(slot) = self.slots.get_mut(&at) else {
                 continue;
             };
+            if slot.blocks.is_some() && self.kept.binary_search(&at).is_ok() {
+                continue;
+            }
             self.bytes -= slot.size();
-            if slot.changed == 0 {
+            if slot.changed == slot.saved {
+                self.forgotten = self.forgotten.max(slot.changed);
                 self.slots.remove(&at);
             } else {
                 slot.frames = Default::default();
@@ -274,10 +240,21 @@ pub struct World {
     shared: [OnceLock<SharedChunk>; versions::COUNT],
     spawn: OnceLock<[f64; 3]>,
     cache_limit: usize,
+    save: Save,
 }
 
 impl World {
+    /// A world that is gone when the server stops.
+    #[cfg(test)]
     pub fn new(generator: Box<dyn WorldGenerator>, compression: Option<usize>) -> Self {
+        Self::with_save(generator, compression, Save::default())
+    }
+
+    pub fn with_save(
+        generator: Box<dyn WorldGenerator>,
+        compression: Option<usize>,
+        save: Save,
+    ) -> Self {
         Self {
             same: generator
                 .same_everywhere()
@@ -288,15 +265,38 @@ impl World {
             shared: Default::default(),
             spawn: OnceLock::new(),
             cache_limit: CACHE_LIMIT,
+            save,
         }
     }
 
-    pub fn from_config(cfg: &config::World, compression: Option<usize>) -> Self {
-        let generator: Box<dyn WorldGenerator> = match cfg.generator {
-            config::Generator::Flat => Box::new(generate::Flat),
-            config::Generator::Noise => Box::new(generate::Noise::new(cfg.seed)),
+    /// Opens the world in the folder from the settings, or starts a new one there.
+    pub fn from_config(cfg: &config::World, compression: Option<usize>) -> io::Result<Self> {
+        let wanted = Terrain {
+            seed: cfg.seed.0,
+            flat: cfg.generator == config::Generator::Flat,
+            structures: true,
         };
-        Self::new(generator, compression)
+        let (save, terrain) = Save::open(&cfg.folder, wanted).map_err(|e| {
+            io::Error::new(e.kind(), format!("world {}: {e}", cfg.folder.display()))
+        })?;
+        if terrain != wanted {
+            tracing::info!(
+                "the world in {} goes on with its own seed {} and {} terrain",
+                cfg.folder.display(),
+                terrain.seed,
+                if terrain.flat { "flat" } else { "natural" }
+            );
+        }
+        let generator: Box<dyn WorldGenerator> = if terrain.flat {
+            Box::new(generate::Flat)
+        } else {
+            Box::new(generate::Natural::new(terrain.seed))
+        };
+        Ok(Self::with_save(generator, compression, save))
+    }
+
+    pub fn save(&self) -> &Save {
+        &self.save
     }
 
     fn lock(&self) -> MutexGuard<'_, Store> {
@@ -311,30 +311,56 @@ impl World {
     /// Where players appear. The first call works it out, which can take milliseconds.
     pub fn spawn(&self) -> [f64; 3] {
         *self.spawn.get_or_init(|| {
-            let (x, z) = self.generator.spawn_column();
-            let chunk = self.generator.generate(x >> 4, z >> 4);
-            let y = chunk.surface((x & 15) as usize, (z & 15) as usize);
+            if let Some([x, y, z]) = self.save.spawn() {
+                return [x as f64 + 0.5, y as f64, z as f64 + 0.5];
+            }
+            let [x, y, z] = self.generator.spawn().unwrap_or_else(|| {
+                let y = self.generator.generate(0, 0).surface(0, 0);
+                [0, y, 0]
+            });
+            if let Err(e) = self.save.set_spawn([x, y, z]) {
+                tracing::error!("could not save where players appear: {e}");
+            }
             [x as f64 + 0.5, y as f64, z as f64 + 0.5]
         })
     }
 
-    /// The chunk's blocks as they are now, generating them if needed.
-    fn chunk(&self, at: ChunkPos) -> Arc<Chunk> {
-        if let Some(slot) = self.lock().touch(at)
-            && let Some(c) = &slot.blocks
-        {
-            return c.clone();
+    /// The chunk as it was saved or, if it never was, as it is generated.
+    fn make(&self, at: ChunkPos) -> Arc<Chunk> {
+        match (self.save.load_chunk(at), &self.same) {
+            (Some(saved), _) => Arc::new(saved),
+            (None, Some(same)) => same.clone(),
+            (None, None) => Arc::new(self.generator.generate(at.0, at.1)),
         }
-        if let Some(c) = &self.same {
-            return c.clone();
+    }
+
+    /// The chunk's blocks as they are now, loading or generating them if needed.
+    pub fn chunk(&self, at: ChunkPos) -> Arc<Chunk> {
+        loop {
+            let mut store = self.lock();
+            if let Some(slot) = store.touch(at)
+                && let Some(c) = &slot.blocks
+            {
+                return c.clone();
+            }
+            let forgotten = store.forgotten;
+            drop(store);
+            let made = self.make(at);
+            if self.same.as_ref().is_some_and(|s| Arc::ptr_eq(s, &made)) {
+                return made;
+            }
+            let mut store = self.lock();
+            if store.forgotten != forgotten {
+                // It may have been changed, saved and forgotten since we looked.
+                continue;
+            }
+            let mut out = made.clone();
+            store.update(at, self.cache_limit, |slot| {
+                // Someone else may have made and even changed it meanwhile.
+                out = slot.blocks.get_or_insert(made).clone();
+            });
+            return out;
         }
-        let made = Arc::new(self.generator.generate(at.0, at.1));
-        let mut out = made.clone();
-        self.lock().update(at, self.cache_limit, |slot| {
-            // Someone else may have made and even changed it meanwhile.
-            out = slot.blocks.get_or_insert(made).clone();
-        });
-        out
     }
 
     /// The block at a position; air above and below the world.
@@ -344,6 +370,32 @@ impl World {
         }
         self.chunk(p.chunk())
             .get((p.x & 15) as usize, p.y, (p.z & 15) as usize)
+    }
+
+    /// The block if its chunk is in memory; for things that can wait a moment.
+    pub fn block_in_memory(&self, p: BlockPos) -> Option<BlockState> {
+        self.in_memory(p.chunk()).then(|| self.block(p))
+    }
+
+    /// Whether the chunk's blocks can be looked at without making or loading them.
+    pub fn in_memory(&self, at: ChunkPos) -> bool {
+        let store = self.lock();
+        match store.slots.get(&at) {
+            Some(slot) if slot.blocks.is_some() => true,
+            Some(slot) if slot.changed > 0 => false,
+            _ => self.same.is_some() && self.save.has_chunk(at) == Some(false),
+        }
+    }
+
+    /// Keeps the blocks of these chunks in memory, and only the ones of these, no matter
+    /// how much it is. Returns those that are not there yet, for [`Maker::load`].
+    pub fn keep(&self, mut chunks: Vec<ChunkPos>) -> Vec<ChunkPos> {
+        chunks.sort_unstable();
+        chunks.dedup();
+        let missing = chunks.iter().filter(|c| !self.in_memory(**c)).copied();
+        let missing = missing.collect();
+        self.lock().kept = chunks;
+        missing
     }
 
     /// Changes a block and returns the old one; `None` outside the world's height.
@@ -372,10 +424,12 @@ impl World {
 
     /// Whether the chunk was changed after the given revision.
     pub fn changed_since(&self, at: ChunkPos, revision: u64) -> bool {
-        self.lock()
-            .slots
-            .get(&at)
-            .is_some_and(|s| s.changed > revision)
+        let store = self.lock();
+        match store.slots.get(&at) {
+            Some(s) if s.changed > 0 => s.changed > revision,
+            // Saved and forgotten: it may have been this one.
+            _ => store.forgotten > revision && self.save.has_chunk(at) != Some(false),
+        }
     }
 
     /// The chunk's packet if it does not have to be made.
@@ -389,6 +443,9 @@ impl World {
             _ => {
                 drop(store);
                 let c = self.same.as_ref()?;
+                if self.save.has_chunk(at) != Some(false) {
+                    return None;
+                }
                 Some(Encoded::Shared(
                     self.shared[v.index()].get_or_init(|| SharedChunk::new(c, v)),
                 ))
@@ -396,34 +453,81 @@ impl World {
         }
     }
 
-    /// Makes the chunk's packet and remembers it. Takes about a millisecond: call it
+    /// Makes the chunk's packet and remembers it. Takes some milliseconds: call it
     /// where that blocks nobody.
     pub fn encode(&self, v: &Version, at: ChunkPos) -> Bytes {
-        let known = self.lock().touch(at).map(|s| {
-            let frame = s.frames[v.index()].clone();
-            (frame, s.blocks.clone(), s.changed)
-        });
-        let (frame, blocks, changed) = known.unwrap_or_default();
-        if let Some(frame) = frame {
+        loop {
+            let mut store = self.lock();
+            let forgotten = store.forgotten;
+            let known = store.touch(at).map(|s| {
+                let frame = s.frames[v.index()].clone();
+                (frame, s.blocks.clone(), s.changed)
+            });
+            drop(store);
+            let (frame, blocks, changed) = known.unwrap_or_default();
+            if let Some(frame) = frame {
+                return frame;
+            }
+            let blocks = blocks.unwrap_or_else(|| self.make(at));
+            let frame = wire::framed(&blocks, v, at, self.compression);
+            let mut store = self.lock();
+            if store.forgotten != forgotten {
+                continue;
+            }
+            store.update(at, self.cache_limit, |slot| {
+                if slot.changed == changed {
+                    slot.frames[v.index()] = Some(frame.clone());
+                    // Making them again would take longer than they are large.
+                    if self.same.is_none() && slot.blocks.is_none() {
+                        slot.blocks = Some(blocks);
+                    }
+                }
+            });
             return frame;
         }
-        let blocks = blocks
-            .or_else(|| self.same.clone())
-            .unwrap_or_else(|| Arc::new(self.generator.generate(at.0, at.1)));
-        let frame = wire::framed(&blocks, v, at, self.compression);
-        self.lock().update(at, self.cache_limit, |slot| {
-            if slot.changed == changed {
-                slot.frames[v.index()] = Some(frame.clone());
+    }
+
+    /// Writes the chunks that changed since the last time and returns how many.
+    pub fn save_chunks(&self) -> io::Result<usize> {
+        if !self.save.on_disk() {
+            return Ok(0);
+        }
+        let changed: HashMap<ChunkPos, (Arc<Chunk>, u64)> = self
+            .lock()
+            .slots
+            .iter()
+            .filter(|(_, s)| s.changed > s.saved)
+            .filter_map(|(at, s)| Some((*at, (s.blocks.clone()?, s.changed))))
+            .collect();
+        let chunks = changed.iter().map(|(at, (c, _))| (*at, &**c));
+        self.save.save_chunks(chunks, |done| {
+            let mut store = self.lock();
+            for at in done {
+                if let Some(slot) = store.slots.get_mut(at) {
+                    slot.saved = changed[at].1;
+                }
             }
-        });
-        frame
+        })?;
+        let (mut store, limit) = (self.lock(), self.cache_limit);
+        if store.bytes > limit {
+            store.shrink(limit / 4 * 3);
+        }
+        Ok(changed.len())
+    }
+
+    /// Forgets what was only needed while new land was made. Call it now and then.
+    pub fn forget_old(&self) {
+        self.generator.forget_old();
     }
 
     /// Forgets everything that can be made again.
     pub fn trim(&self) {
         let mut store = self.lock();
+        store.kept = Vec::new();
         store.shrink(0);
         store.slots.shrink_to_fit();
+        drop(store);
+        self.generator.trim();
     }
 
     /// Chunks in memory.
@@ -451,17 +555,6 @@ mod tests {
 
     fn v(protocol: i32) -> &'static Version {
         versions::get(protocol).unwrap()
-    }
-
-    #[test]
-    fn every_biome_exists_in_every_version() {
-        for (i, (b, name)) in Biome::ALL.iter().enumerate() {
-            assert_eq!(*b as usize, i);
-            for p in [775, 776, 777] {
-                let r = v(p).data.registry("minecraft:worldgen/biome").unwrap();
-                assert!(r.index_of(name).is_some(), "{name} in {p}");
-            }
-        }
     }
 
     #[test]
@@ -518,7 +611,7 @@ mod tests {
 
     #[test]
     fn the_cache_is_bounded_and_keeps_changes() {
-        let mut w = World::new(Box::new(generate::Noise::new(1)), Some(256));
+        let mut w = World::new(Box::new(generate::Hills(1)), Some(256));
         w.cache_limit = 100_000;
         let dug = BlockPos::new(3, 10, 3);
         w.set(dug, block::GLASS.state());
@@ -540,6 +633,45 @@ mod tests {
         let was = w.block(p);
         w.trim();
         assert_eq!(w.block(p), was);
+    }
+
+    #[test]
+    fn saved_chunks_are_forgotten_and_come_back() {
+        let dir = crate::save::tests::Folder::new("world");
+        let terrain = Terrain {
+            seed: 1,
+            flat: true,
+            structures: false,
+        };
+        let open = || {
+            let (save, _) = Save::open(dir.path(), terrain).unwrap();
+            World::with_save(Box::new(generate::Flat), Some(256), save)
+        };
+        let w = open();
+        let (a, b) = (BlockPos::new(5, 70, 5), BlockPos::new(-500, -61, 9));
+        w.set(a, block::GLASS.state());
+        let before = w.revision();
+        w.set(b, block::STONE.state());
+        assert_eq!(w.save_chunks().unwrap(), 2);
+        assert_eq!(w.save_chunks().unwrap(), 0);
+        w.trim();
+        assert_eq!(w.cached().0, 0);
+        assert!(w.ready(v(777), a.chunk()).is_none(), "not the shared one");
+        assert!(w.ready(v(777), (9, 9)).is_some());
+        assert!(w.changed_since(b.chunk(), before), "even if forgotten");
+        assert!(!w.changed_since((9, 9), 0));
+        w.encode(v(777), a.chunk());
+        assert_eq!(w.block(a).block(), block::GLASS);
+        // A change after loading is saved again.
+        w.set(a, block::DIRT.state());
+        assert_eq!(w.save_chunks().unwrap(), 1);
+        assert_eq!(w.spawn(), [0.5, -60.0, 0.5]);
+        drop(w);
+
+        let w = open();
+        assert_eq!(w.block(a).block(), block::DIRT);
+        assert_eq!(w.block(b).block(), block::STONE);
+        assert_eq!(w.spawn(), [0.5, -60.0, 0.5]);
     }
 
     #[test]

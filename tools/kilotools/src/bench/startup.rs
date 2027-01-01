@@ -2,7 +2,7 @@
 //! record its memory.
 
 use super::Options;
-use super::pdf::{self, Align, Pdf};
+use super::pdf::{self, Pdf};
 use super::server::Spec;
 use super::stats::{Summary, describe, fmt};
 use crate::sys;
@@ -41,6 +41,18 @@ pub struct Results {
     binary_size_mb: Option<f64>,
     runs: Vec<Run>,
     summary: Summaries,
+}
+
+impl Results {
+    /// For the website.
+    pub fn key_figures(&self) -> serde_json::Value {
+        serde_json::json!({
+            "runs": self.runs.len(),
+            "readyMs": self.summary.first_status_ms.p50,
+            "idleMiB": self.summary.rss_settled_mb.p50,
+            "programMiB": self.binary_size_mb,
+        })
+    }
 }
 
 pub fn run(root: &Path, o: &Options, ctx: &Ctx) -> Result<Results> {
@@ -103,9 +115,9 @@ pub fn render(r: &Results, pdf: &mut Pdf) {
     let last = r.runs.last();
     let item = |k: &str, v: String| vec![k.to_owned(), v];
     let count = |f: fn(&Run) -> u32| last.map_or("-".into(), |l| f(l).to_string());
-    pdf::table_page(
-        pdf,
-        "Startup",
+    let mut page = pdf.page("Startup performances");
+    let y = pdf::tables(
+        &mut page,
         &[
             (
                 "Cold start timings and memory",
@@ -133,28 +145,18 @@ pub fn render(r: &Results, pdf: &mut Pdf) {
         ],
     );
 
-    let mut page = pdf.page(pdf::A4_LANDSCAPE);
-    page.text(
-        50.0,
-        45.0,
-        14.0,
-        true,
-        pdf::ACCENT,
-        Align::Left,
-        "Startup per run",
-    );
     type Field = fn(&Run) -> f64;
     type Series = (&'static str, Field, u32);
     let charts: [(&str, Series, Series); 2] = [
         (
             "ms since spawn",
-            ("first status reply", |r| r.first_status_ms, pdf::ACCENT),
-            ("TCP port open", |r| r.port_open_ms, pdf::ORANGE),
+            ("first status reply", |r| r.first_status_ms, pdf::LIGHT),
+            ("TCP port open", |r| r.port_open_ms, pdf::BLACK),
         ),
         (
             "MiB",
-            ("RSS idle", |r| r.rss_settled_mb, pdf::GREEN),
-            ("RSS at ready", |r| r.rss_ready_mb, pdf::RED),
+            ("RSS idle", |r| r.rss_settled_mb, pdf::LIGHT),
+            ("RSS at ready", |r| r.rss_ready_mb, pdf::BLACK),
         ),
     ];
     for (i, (unit, bars, line)) in charts.into_iter().enumerate() {
@@ -162,7 +164,7 @@ pub fn render(r: &Results, pdf: &mut Pdf) {
             |f: Field| -> Vec<(f64, f64)> { r.runs.iter().map(|x| (x.run as f64, f(x))).collect() };
         let (b, l) = (points(bars.1), points(line.1));
         let top = b.iter().chain(&l).map(|p| p.1).fold(0.0, f64::max);
-        let area = [90.0, 75.0 + 250.0 * i as f64, 690.0, 190.0];
+        let area = [110.0, y + 20.0 + 205.0 * i as f64, 428.0, 140.0];
         let ax = page.axes(
             area,
             (0.4, r.runs.len() as f64 + 0.6, 1.0),
@@ -172,7 +174,11 @@ pub fn render(r: &Results, pdf: &mut Pdf) {
         );
         ax.bars(&mut page, &b, 0.8, bars.2);
         ax.line(&mut page, &l, line.2, 1.2);
-        page.legend(780.0, area[1] - 8.0, &[(bars.0, bars.2), (line.0, line.2)]);
+        page.legend(
+            pdf::RIGHT,
+            area[1] - 8.0,
+            &[(bars.0, bars.2), (line.0, line.2)],
+        );
     }
     pdf.add(page);
 }

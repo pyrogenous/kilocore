@@ -13,9 +13,19 @@ mod multiplayer;
 /// 26.3, the newest layout: Session ID in Login Success and shifted config IDs.
 const PROTOCOL: i32 = 777;
 
+/// For a world of its own. Temporary folders are left to the system.
+fn new_folder() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join("kilocore-tests");
+    dir.join(format!("{}-{n}", std::process::id()))
+}
+
 fn flat_world() -> config::World {
     config::World {
         generator: config::Generator::Flat,
+        folder: new_folder(),
         operators: vec!["Admin".into()],
         ..Default::default()
     }
@@ -33,6 +43,7 @@ fn settings(online: bool, threshold: i32, session_server: &str) -> LoginSettings
         &flat_world(),
         crate::play::PlaySettings::for_tests(2, Duration::from_secs(10)),
     )
+    .unwrap()
 }
 
 /// Starts `run` on one accepted connection; returns the client side.

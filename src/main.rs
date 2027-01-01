@@ -9,6 +9,7 @@ mod mechanics;
 mod net;
 mod play;
 mod players;
+mod save;
 mod server;
 mod status;
 mod text;
@@ -113,7 +114,7 @@ fn start(config_path: PathBuf, started: Instant) -> Result<(), Box<dyn std::erro
             &cfg.login,
             &cfg.world,
             play::PlaySettings::new(&cfg.world, cfg.status.max_players),
-        ),
+        )?,
         timeout: Duration::from_millis(cfg.network.handshake_timeout_ms),
     });
 
@@ -159,11 +160,68 @@ fn start(config_path: PathBuf, started: Instant) -> Result<(), Box<dyn std::erro
         console::spawn(players.clone(), stop.clone(), started);
         tokio::select! {
             _ = server::run(listener, shared, cfg.network.max_connections) => {}
-            _ = tokio::signal::ctrl_c() => {}
+            () = asked_to_stop() => {}
             () = stop.notified() => {}
+            () = autosave(&players, cfg.world.save_interval_minutes) => {}
         }
         tracing::info!("shutting down");
         players.shut_down().await;
+        let saving = tokio::task::spawn_blocking(move || players.save());
+        let saved = saving
+            .await?
+            .map_err(|e| format!("the world could not be saved: {e}"))?;
+        tracing::info!("saved the world ({saved} changed chunks)");
         Ok::<(), Box<dyn std::error::Error>>(())
     })
+}
+
+/// Saves from time to time. Never returns.
+async fn autosave(players: &Arc<players::Players>, minutes: u64) {
+    let interval = Duration::from_secs(minutes.clamp(1, 24 * 60) * 60);
+    loop {
+        tokio::time::sleep(interval).await;
+        let players = players.clone();
+        match tokio::task::spawn_blocking(move || players.save()).await {
+            Ok(Ok(0)) | Err(_) => {}
+            Ok(Ok(n)) => tracing::info!("saved {n} changed chunks"),
+            Ok(Err(e)) => tracing::error!("could not save the world, trying again later: {e}"),
+        }
+    }
+}
+
+/// Ctrl+C, or the system or a service manager wants the server to stop.
+#[cfg(unix)]
+async fn asked_to_stop() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut term), Ok(mut hup)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
+    ) else {
+        let _ = tokio::signal::ctrl_c().await;
+        return;
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+        _ = hup.recv() => {}
+    }
+}
+
+/// Ctrl+C, the window was closed, or the computer shuts down. Windows gives a few
+/// seconds to finish.
+#[cfg(windows)]
+async fn asked_to_stop() {
+    use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_shutdown};
+    let (Ok(mut close), Ok(mut shutdown), Ok(mut stop)) =
+        (ctrl_close(), ctrl_shutdown(), ctrl_break())
+    else {
+        let _ = tokio::signal::ctrl_c().await;
+        return;
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = close.recv() => {}
+        _ = shutdown.recv() => {}
+        _ = stop.recv() => {}
+    }
 }

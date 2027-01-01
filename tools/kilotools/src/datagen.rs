@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod tables;
+mod world;
 use tables::{CANONICAL, Tags};
 
 #[derive(Clone, Debug)]
@@ -659,12 +660,13 @@ fn write_tables(
     let source = reports.dir.join("Extract.java");
     fs::write(&source, include_str!("Extract.java"))?;
     let extract = reports.dir.join("extract.tsv");
+    let world = reports.dir.join("world.tsv");
     run_java(
         &opts.java,
         &opts.minecraft_dir,
         &opts.version,
         &reports.dir,
-        [source, extract.clone()].into_iter(),
+        [source, extract.clone(), world.clone()].into_iter(),
     )?;
     let mut components = BTreeMap::new();
     for e in fs::read_dir(reports.dir.join("reports/minecraft/components/item"))? {
@@ -685,7 +687,7 @@ fn write_tables(
             );
         }
     }
-    let src = tables::render(
+    let (src, block_names) = tables::render(
         &tables::Input {
             extract: &fs::read_to_string(&extract)?,
             blocks: &reports.blocks,
@@ -701,11 +703,25 @@ fn write_tables(
     fs::create_dir_all(&dir)?;
     let path = dir.join("tables.rs");
     fs::write(&path, src)?;
+    fs::write(dir.join("names.txt"), block_names)?;
     let _ = Command::new("rustfmt")
         .args(["--edition", "2024"])
         .arg(&path)
         .status();
     log(format!("wrote {}", path.display()));
+
+    let data = world::pack(&fs::read_to_string(&world)?, names, |path| {
+        Ok(serde_json::from_str(&read_entry(jar, path)?)?)
+    })?;
+    let path = opts
+        .out_dir
+        .join("../../world/generate/vanilla/overworld.bin");
+    fs::write(&path, &data)?;
+    log(format!(
+        "wrote {} ({} KiB)",
+        path.display(),
+        data.len() / 1024
+    ));
     Ok(())
 }
 

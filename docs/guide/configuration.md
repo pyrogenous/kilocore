@@ -77,10 +77,12 @@ What players find when they join. See [The world](./world).
 
 | Setting | Default | What it does |
 |---|---|---|
-| `generator` | `"noise"` | `noise` for natural terrain, `flat` for a flat world. |
-| `seed` | random | Any whole number. The same seed always makes the same terrain. A new file gets a random one; without this line it is 0. |
-| `game_mode` | `"creative"` | `survival`, `creative`, `adventure` or `spectator`. |
-| `operators` | `[]` | Names of the players who may use [`/gamemode`](./chat#commands). [`op`](./console) adds one while the server runs. |
+| `generator` | `"noise"` | `noise` for the terrain of Minecraft 26.3, `flat` for a flat world. Counts when a world is made; an existing one keeps its own. |
+| `seed` | random | A whole number, or a text in quotes, as in the game. Counts when a world is made. A new file gets a random one; without this line it is 0. |
+| `folder` | `"world"` | Where the [world is saved](./world#saving), next to `server.toml`. |
+| `save_interval_minutes` | `5` | How often the world is saved while the server runs, from 1 to 1440 minutes. It is always saved when the server stops. |
+| `game_mode` | `"creative"` | For players who join for the first time: `survival`, `creative`, `adventure` or `spectator`. Others keep the mode they had. |
+| `operators` | `[]` | Names of the players who may use [`/gamemode`](./chat#commands). [`op`](./console) adds more while the server runs. |
 | `view_distance` | `6` | How many chunks players see in each direction, from 2 to 32. |
 | `keep_alive_interval_ms` | `10000` | How often the server checks that a player is still there. |
 | `keep_alive_timeout_ms` | `30000` | A player who does not answer within this time is disconnected. |

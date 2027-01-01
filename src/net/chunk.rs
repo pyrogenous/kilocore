@@ -24,7 +24,9 @@ use super::compression::Prebuilt;
 use super::conn;
 use super::varint;
 use super::versions::Version;
-use crate::world::{Biome, Chunk, ChunkPos, HEIGHT, Light, SECTIONS, Section, longs};
+use crate::world::{
+    Biome, Biomes, Chunk, ChunkPos, HEIGHT, Light, SECTIONS, Section, longs, pack_longs,
+};
 use bytes::Bytes;
 
 /// Heightmap types the client uses: WORLD_SURFACE, MOTION_BLOCKING,
@@ -96,11 +98,9 @@ fn write_tail(chunk: &Chunk, v: &Version, out: &mut Vec<u8>) {
     }
 
     let mut data = Vec::with_capacity(48 * 1024);
-    let mut biomes = Vec::new();
-    write_biomes(&chunk.biomes, v, &mut biomes);
-    for s in &chunk.sections {
+    for (s, biomes) in chunk.sections.iter().zip(&chunk.biomes) {
         write_section(s, v, &mut data);
-        data.extend_from_slice(&biomes);
+        write_biomes(biomes, v, &mut data);
     }
     varint_into(data.len() as i32, out);
     out.extend_from_slice(&data);
@@ -158,18 +158,8 @@ fn bits_for(n: usize) -> usize {
     (usize::BITS - n.saturating_sub(1).leading_zeros()) as usize
 }
 
-/// Packs `values` into longs that no value spans.
 fn pack_into(values: impl Iterator<Item = u64>, bits: usize, out: &mut Vec<u8>) {
-    let (mut long, mut used) = (0u64, 0);
-    for v in values {
-        if used + bits > 64 {
-            out.extend_from_slice(&long.to_be_bytes());
-            (long, used) = (0, 0);
-        }
-        long |= v << used;
-        used += bits;
-    }
-    if used > 0 {
+    for long in pack_longs(values, bits) {
         out.extend_from_slice(&long.to_be_bytes());
     }
 }
@@ -209,16 +199,19 @@ fn write_section(s: &Section, v: &Version, out: &mut Vec<u8>) {
     }
 }
 
-/// The biomes container: 4×4×4 cells, here the same at each height.
-fn write_biomes(biomes: &[Biome; 16], v: &Version, out: &mut Vec<u8>) {
-    let registry = v.data.registry("minecraft:worldgen/biome");
-    let id = |b: Biome| {
-        registry
-            .and_then(|r| r.index_of(Biome::ALL[b as usize].1))
-            .unwrap_or(0)
+/// The biomes container: 4×4×4 cells.
+fn write_biomes(biomes: &Biomes, v: &Version, out: &mut Vec<u8>) {
+    let id = |b: Biome| b.id_in(v);
+    let biomes = match biomes {
+        Biomes::Uniform(b) => {
+            out.push(0);
+            varint_into(id(*b), out);
+            return;
+        }
+        Biomes::Cells(cells) => cells,
     };
     let mut palette: Vec<Biome> = Vec::new();
-    for b in biomes {
+    for b in biomes.iter() {
         if !palette.contains(b) {
             palette.push(*b);
         }
@@ -229,7 +222,6 @@ fn write_biomes(biomes: &[Biome; 16], v: &Version, out: &mut Vec<u8>) {
         return;
     }
     let bits = bits_for(palette.len());
-    let cells = biomes.iter().cycle().take(64);
     if bits <= 3 {
         out.push(bits as u8);
         varint_into(palette.len() as i32, out);
@@ -237,11 +229,12 @@ fn write_biomes(biomes: &[Biome; 16], v: &Version, out: &mut Vec<u8>) {
             varint_into(id(*b), out);
         }
         let index = |b: &Biome| palette.iter().position(|p| p == b).unwrap_or(0) as u64;
-        pack_into(cells.map(index), bits, out);
+        pack_into(biomes.iter().map(index), bits, out);
     } else {
+        let registry = v.data.registry("minecraft:worldgen/biome");
         let bits = bits_for(registry.map_or(0, |r| r.entries.len()));
         out.push(bits as u8);
-        pack_into(cells.map(|b| id(*b) as u64), bits, out);
+        pack_into(biomes.iter().map(|b| id(*b) as u64), bits, out);
     }
 }
 
@@ -251,7 +244,7 @@ pub mod tests {
     use crate::data::{BlockState, block};
     use crate::net::buf::Reader;
     use crate::net::versions;
-    use crate::world::generate::{Flat, Noise, WorldGenerator};
+    use crate::world::generate::{Flat, Hills, WorldGenerator};
     use crate::world::{MIN_Y, SEA_LEVEL};
 
     fn v(protocol: i32) -> &'static Version {
@@ -397,7 +390,7 @@ pub mod tests {
 
     #[test]
     fn natural_chunks_decode_to_their_blocks() {
-        let g = Noise::new(7);
+        let g = Hills(7);
         for p in [775, 776, 777] {
             let v = v(p);
             for at in [(0, 0), (-40, 12)] {
@@ -428,7 +421,8 @@ pub mod tests {
     fn many_kinds_of_blocks_and_biomes() {
         // Over 256 states in one section, and more biomes than a palette allows.
         let states: Vec<_> = (0..4096u16).map(|i| BlockState(i * 8 % 35_000)).collect();
-        let chunk = Chunk::from_states(&states, std::array::from_fn(|i| Biome::ALL[i].0));
+        let kinds: [Biome; 64] = std::array::from_fn(|i| Biome(i as u8 % 9));
+        let chunk = Chunk::from_states(&states, std::array::from_fn(|_| Biomes::from(kinds)));
         for (p, bits) in [(775, 15), (776, 15), (777, 16)] {
             let v = v(p);
             assert_eq!(bits_for(v.data.state_count as usize), bits);
@@ -438,9 +432,8 @@ pub mod tests {
             for (i, s) in states.iter().enumerate() {
                 assert_eq!(c.sections[0].2[i], v.data.state(s.0));
             }
-            let registry = v.data.registry("minecraft:worldgen/biome").unwrap();
             for (i, b) in c.sections[0].3.iter().enumerate() {
-                assert_eq!(registry.entries[*b as usize], Biome::ALL[i % 16].1);
+                assert_eq!(*b, kinds[i].id_in(v));
             }
         }
     }

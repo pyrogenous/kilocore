@@ -60,14 +60,20 @@ disconnect_message = "&eThis server needs Minecraft 26.1 or newer to join the wo
 # "noise": natural terrain with biomes, caves, ores and trees.
 # "flat": bedrock, two layers of dirt and one of grass.
 generator = "noise"
-# The same seed always makes the same terrain. What players build is not saved yet:
-# a restart brings back the world as it was generated.
+# The same seed always makes the same terrain. A number, or a text in quotes.
+# Generator and seed are for new worlds: one that exists keeps its own.
 seed = 0
+# The world's folder, relative to this file, in the format of Minecraft 26.3.
+# Without one, a new world is made.
+folder = "world"
+# Changes are saved this often, and when the server stops.
+save_interval_minutes = 5
 # Chunks sent around the player, in each direction (2 to 32).
 view_distance = 6
-# survival, creative, adventure or spectator.
+# For players who come for the first time: survival, creative, adventure or spectator.
 game_mode = "creative"
-# Names of players who may use /gamemode. With online_mode = false anyone can join
+# Names of players who may use /gamemode, besides those made operators with the
+# console command op. With online_mode = false anyone can join
 # under these names.
 operators = []
 # Keep-Alive packets are sent this often; a client that does not answer within
@@ -169,11 +175,38 @@ pub enum Generator {
     Flat,
 }
 
+/// A number, or a text that becomes one the way the game does it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(from = "RawSeed")]
+pub struct Seed(pub i64);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawSeed {
+    Number(i64),
+    Text(String),
+}
+
+impl From<RawSeed> for Seed {
+    fn from(raw: RawSeed) -> Self {
+        Self(match raw {
+            RawSeed::Number(n) => n,
+            RawSeed::Text(t) => t.trim().parse().unwrap_or_else(|_| {
+                // Java's String.hashCode.
+                let hash = t.trim().encode_utf16();
+                hash.fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(c as i32)) as i64
+            }),
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct World {
     pub generator: Generator,
-    pub seed: i64,
+    pub seed: Seed,
+    pub folder: PathBuf,
+    pub save_interval_minutes: u64,
     pub operators: Vec<String>,
     pub view_distance: u8,
     pub game_mode: GameMode,
@@ -185,7 +218,9 @@ impl Default for World {
     fn default() -> Self {
         Self {
             generator: Generator::Noise,
-            seed: 0,
+            seed: Seed(0),
+            folder: "world".into(),
+            save_interval_minutes: 5,
             operators: Vec::new(),
             view_distance: 6,
             game_mode: GameMode::Creative,
@@ -222,17 +257,17 @@ impl Default for Update {
 
 impl Config {
     /// Loads `path`, creating it with defaults if it does not exist.
-    /// Relative paths inside the config (the icon) are resolved against its directory.
+    /// Relative paths inside the config (the icon, the world) are resolved against its directory.
     pub fn load_or_create(path: &Path) -> io::Result<Self> {
         let text = match fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // Every new server gets its own world.
-                let mut seed = [0; 4];
+                let mut seed = [0; 8];
                 let text = match getrandom::fill(&mut seed) {
                     Ok(()) => DEFAULT_CONFIG.replacen(
                         "seed = 0",
-                        &format!("seed = {}", i32::from_ne_bytes(seed)),
+                        &format!("seed = {}", i64::from_ne_bytes(seed)),
                         1,
                     ),
                     Err(_) => DEFAULT_CONFIG.to_owned(),
@@ -248,12 +283,10 @@ impl Config {
         if cfg.status.online_players.is_some() {
             tracing::info!("online_players is no longer used: the list shows the real count");
         }
-        if let Some(icon) = &cfg.status.icon
-            && icon.is_relative()
-        {
-            let base = path.parent().unwrap_or(Path::new("."));
-            cfg.status.icon = Some(base.join(icon));
-        }
+        // An absolute path stays as it is.
+        let base = path.parent().unwrap_or(Path::new("."));
+        cfg.status.icon = cfg.status.icon.map(|icon| base.join(icon));
+        cfg.world.folder = base.join(&cfg.world.folder);
         Ok(cfg)
     }
 }
@@ -272,7 +305,10 @@ mod tests {
         assert_eq!(cfg.login.compression_threshold, 256);
         assert_eq!(cfg.world.view_distance(), 6);
         assert_eq!(cfg.world.game_mode, GameMode::Creative);
-        assert_eq!((cfg.world.generator, cfg.world.seed), (Generator::Noise, 0));
+        assert_eq!(
+            (cfg.world.generator, cfg.world.seed),
+            (Generator::Noise, Seed(0))
+        );
         assert!(cfg.world.operators.is_empty());
         assert_eq!(
             (cfg.status.max_players, cfg.status.online_players),
@@ -290,7 +326,13 @@ mod tests {
         let far: World = toml::from_str("view_distance = 200\ngame_mode = \"spectator\"").unwrap();
         assert_eq!(far.view_distance(), 32);
         let flat: World = toml::from_str("generator = \"flat\"\nseed = -5").unwrap();
-        assert_eq!((flat.generator, flat.seed), (Generator::Flat, -5));
+        assert_eq!((flat.generator, flat.seed), (Generator::Flat, Seed(-5)));
+        let seed = |s: &str| toml::from_str::<World>(s).unwrap().seed.0;
+        assert_eq!(seed("seed = \"North Carolina\""), -343_522_682);
+        assert_eq!(
+            seed("seed = \" -4172144997902289642 \""),
+            -4_172_144_997_902_289_642
+        );
         assert!(toml::from_str::<World>("generator = \"void\"").is_err());
         assert_eq!(far.game_mode, GameMode::Spectator);
         assert!(toml::from_str::<World>("game_mode = \"god\"").is_err());

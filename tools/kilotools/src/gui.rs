@@ -239,7 +239,7 @@ impl App {
         let o = &mut self.bench;
         ui.horizontal(|ui| {
             for (what, label) in [
-                (What::All, "Startup and load"),
+                (What::All, "Everything"),
                 (What::Startup, "Startup only"),
                 (What::Load, "Load only"),
                 (What::Players, "Players"),
@@ -264,7 +264,7 @@ impl App {
                     );
                     ui.end_row();
                 }
-                if o.what == What::Players {
+                if matches!(o.what, What::All | What::Players) {
                     ui.label("Players");
                     field(ui, &mut self.bench_players, "50,100,200");
                     ui.label("Time for each");

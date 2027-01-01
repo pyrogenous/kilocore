@@ -59,6 +59,15 @@ Finished on 30 December 2026, for the release after v0.2.0.
 - `/gamemode` for [operators](./world#game-mode)
 - a [server console](./console): make operators, kick players, send messages and stop the server by typing in its window
 
+## Saving your progress
+
+Finished on 1 January 2027, for the release after v0.3.0.
+
+- [worlds and players are saved](./world#saving), in the folder format of Minecraft 26.3, so a world can move between the official game and Kilocore
+- the [same land as in Minecraft 26.3](./world#how-close-it-is-to-the-official-game) for the same seed: 65 biomes, mountains, rivers, caves, ores, trees and plants, but no structures yet
+- a `save` command, and operators that stay operators
+- [benchmark reports](https://kilomc.org/benchmarks/) on the website for every big step
+
 ## A home on the web
 
 - [kilomc.org](https://kilomc.org/) shows what Kilocore is, how fast it starts and how it compares to other servers
@@ -67,4 +76,4 @@ Finished on 30 December 2026, for the release after v0.2.0.
 
 ## Next
 
-Worlds and players that are saved. Follow along in the [milestones](./milestones).
+Structures such as villages, and crafting. Follow along in the [milestones](./milestones).

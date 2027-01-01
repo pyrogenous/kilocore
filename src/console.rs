@@ -17,12 +17,13 @@ const MAX_LINE: usize = 1024;
 const STACK: usize = 256 * 1024;
 
 const HELP: &str = "\
-op <player>                 let a player use /gamemode, until the server stops
+op <player>                 let a player use /gamemode
 deop <player>               take that back
 gamemode <mode> <player>    survival, creative, adventure or spectator
 say <message>               send a message to everyone
 list                        show who is online
 kick <player> [reason]      disconnect a player
+save                        save the world now; it also happens by itself
 status                      show uptime, memory, chunks and players (also: stats)
 help                        show this list
 stop                        disconnect everyone and stop the server (also: exit)";
@@ -30,6 +31,7 @@ stop                        disconnect everyone and stop the server (also: exit)
 #[derive(Debug, PartialEq)]
 enum Command {
     Hub(HubCommand),
+    Save,
     Status,
     Help,
     Stop,
@@ -90,10 +92,11 @@ fn parse(line: &str) -> Result<Option<Command>, String> {
             }),
             "<player> [reason]",
         ),
-        "list" | "status" | "stats" | "help" | "stop" | "exit" => (
+        "list" | "save" | "status" | "stats" | "help" | "stop" | "exit" => (
             rest.is_empty().then_some(match name {
                 "list" => Command::Hub(HubCommand::List),
                 "help" => Command::Help,
+                "save" => Command::Save,
                 "stop" | "exit" => Command::Stop,
                 _ => Command::Status,
             }),
@@ -176,6 +179,10 @@ fn run(
             Ok(None) => {}
             Ok(Some(Command::Help)) => answer(HELP),
             Ok(Some(Command::Status)) => answer(&status(players, started)),
+            Ok(Some(Command::Save)) => match players.save() {
+                Ok(n) => answer(&format!("Saved the world ({n} changed chunks).")),
+                Err(e) => answer(&format!("The world could not be saved: {e}")),
+            },
             Ok(Some(Command::Stop)) => return Ok(End::Stop),
             // Waiting for the answer keeps piped commands from piling up.
             Ok(Some(Command::Hub(c))) => match players.console(c) {

@@ -64,7 +64,11 @@ sudo systemctl enable --now kilocore
 journalctl -u kilocore -f
 ```
 
-Settings and icon live in `/opt/kilocore`. After changing them, run `sudo systemctl restart kilocore`.
+Settings, icon and the world live in `/opt/kilocore`. After changing settings, run `sudo systemctl restart kilocore`.
+
+## Make backups
+
+The world is the folder `world` next to `server.toml`. Stop the server, copy the folder somewhere else, and start the server again. Copying it while the server runs can catch a file that is half written.
 
 ## Read the log
 

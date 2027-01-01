@@ -49,14 +49,14 @@ pub struct LoginSettings {
 }
 
 impl LoginSettings {
-    pub fn new(cfg: &config::Login, world: &config::World, play: PlaySettings) -> Self {
+    pub fn new(cfg: &config::Login, world: &config::World, play: PlaySettings) -> io::Result<Self> {
         let mut final_reason = Vec::new();
         nbt::write_text(
             &text::to_component(&cfg.disconnect_message),
             &mut final_reason,
         );
         let compression = usize::try_from(cfg.compression_threshold).ok();
-        Self {
+        Ok(Self {
             online_mode: cfg.online_mode,
             compression,
             timeout: Duration::from_millis(cfg.timeout_ms),
@@ -68,11 +68,11 @@ impl LoginSettings {
                 play.max_players,
                 compression,
                 play.view_distance,
-                Arc::new(World::from_config(world, compression)),
+                Arc::new(World::from_config(world, compression)?),
                 &world.operators,
             )),
             play,
-        }
+        })
     }
 
     async fn key(&self) -> io::Result<Arc<ServerKey>> {

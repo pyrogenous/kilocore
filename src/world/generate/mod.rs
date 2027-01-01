@@ -1,14 +1,17 @@
 //! Where new chunks come from.
 //!
 //! A generator is a pure function of its seed and the chunk's position, so chunks that
-//! nobody changed can be thrown away and made again. Structures, more dimensions and
-//! other terrain plug in as further implementations, or steps of [`noise::Noise`].
+//! nobody changed can be thrown away and made again.
 
 mod flat;
-mod noise;
+#[cfg(test)]
+mod hills;
+mod vanilla;
 
 pub use flat::Flat;
-pub use noise::Noise;
+#[cfg(test)]
+pub use hills::Hills;
+pub use vanilla::Natural;
 
 use super::Chunk;
 
@@ -21,8 +24,15 @@ pub trait WorldGenerator: Send + Sync {
         false
     }
 
-    /// The column (in blocks) new players appear in.
-    fn spawn_column(&self) -> (i32, i32) {
-        (0, 0)
+    /// Where new players appear, if the generator knows a good place: the block their
+    /// feet are in.
+    fn spawn(&self) -> Option<[i32; 3]> {
+        None
     }
+
+    /// Forgets what it only remembers to be faster and did not need since the last time.
+    fn forget_old(&self) {}
+
+    /// Forgets everything it only remembers to be faster.
+    fn trim(&self) {}
 }

@@ -410,7 +410,10 @@ fn emptied(state: BlockState) -> BlockState {
 
 /// The block at a player's feet or eyes, for water, lava and ladders.
 pub fn block_at(world: &World, p: [f64; 3]) -> BlockState {
-    world.block(BlockPos::at(p))
+    // Without the chunk there is nothing to drown in for a moment.
+    world
+        .block_in_memory(BlockPos::at(p))
+        .unwrap_or(BlockState::AIR)
 }
 
 #[cfg(test)]

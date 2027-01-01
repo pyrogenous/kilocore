@@ -36,6 +36,24 @@ pub fn longs(bits: usize) -> usize {
     VOLUME.div_ceil(64 / bits)
 }
 
+/// Packs `values` into longs that no value spans.
+pub fn pack_longs(values: impl Iterator<Item = u64>, bits: usize) -> Vec<u64> {
+    let mut out = Vec::new();
+    let (mut long, mut used) = (0u64, 0);
+    for v in values {
+        if used + bits > 64 {
+            out.push(long);
+            (long, used) = (0, 0);
+        }
+        long |= v << used;
+        used += bits;
+    }
+    if used > 0 {
+        out.push(long);
+    }
+    out
+}
+
 /// Bits for a palette of `n` states: at least 4, like the protocol wants.
 fn bits_for(n: usize) -> u8 {
     let bits = (usize::BITS - (n.max(2) - 1).leading_zeros()) as u8;

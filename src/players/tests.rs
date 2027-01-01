@@ -28,7 +28,16 @@ fn join_as(p: &Arc<Players>, name: &str, uuid: u128, protocol: i32, at: Pose) ->
         properties: Vec::new(),
     };
     let v = versions::get(protocol).unwrap();
-    p.join(p.next_entity_id(), profile, v, GameMode::Creative, at, 0)
+    let saved = p.world.save().player(uuid).map(Box::new);
+    p.join(
+        p.next_entity_id(),
+        profile,
+        v,
+        GameMode::Creative,
+        at,
+        0,
+        saved,
+    )
 }
 
 fn join(p: &Arc<Players>, name: &str, at: Pose) -> Membership {
@@ -85,7 +94,15 @@ impl Game {
                     properties: Vec::new(),
                 };
                 let v = versions::get(777).unwrap();
-                p.join(p.next_entity_id(), profile, v, mode, pose(0.5, 0.5), 0)
+                p.join(
+                    p.next_entity_id(),
+                    profile,
+                    v,
+                    mode,
+                    pose(0.5, 0.5),
+                    0,
+                    None,
+                )
             })
             .collect();
         hub.handle_events();

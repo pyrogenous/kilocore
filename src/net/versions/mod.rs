@@ -249,6 +249,11 @@ static VERSIONS: [Version; COUNT] = [
 ];
 
 /// The Play-capable version for a protocol number, if there is one.
+/// The one whose numbers the server uses itself.
+pub fn newest() -> &'static Version {
+    &VERSIONS[COUNT - 1]
+}
+
 pub fn get(protocol: i32) -> Option<&'static Version> {
     VERSIONS.iter().find(|v| v.data.protocol == protocol)
 }

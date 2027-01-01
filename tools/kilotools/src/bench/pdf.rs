@@ -6,17 +6,39 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-pub const A4: (f64, f64) = (595.0, 842.0);
-pub const A4_LANDSCAPE: (f64, f64) = (842.0, 595.0);
+const A4: (f64, f64) = (595.0, 842.0);
+/// The frame of the page header, and everything below it, spans this width.
+pub const LEFT: f64 = 56.7;
+pub const RIGHT: f64 = 538.3;
+/// Where the heading of a page goes.
+const HEADING: f64 = 110.0;
 
-pub const ACCENT: u32 = 0x2a6f97;
-pub const GREEN: u32 = 0x5b8e7d;
-pub const ORANGE: u32 = 0xe07a1f;
-pub const RED: u32 = 0xa23e48;
-pub const BLACK: u32 = 0x222222;
-pub const GRAY: u32 = 0x777777;
-const GRID: u32 = 0xdddddd;
-const HEADER: u32 = 0xeef4f8;
+// Reports are printed in grayscale.
+pub const BLACK: u32 = 0x000000;
+pub const LIGHT: u32 = 0xbbbbbb;
+const GRAY: u32 = 0x777777;
+const GRID: u32 = 0xd0d0d0;
+const SHADE: u32 = 0xeeeeee;
+
+/// Drawn as a black bar. Hidden text is replaced by this, so it is not in the file at
+/// all, and all bars are equally long.
+pub const HIDDEN: &str = "\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}";
+const BLOCK: char = '\u{2588}';
+
+/// The letters KILO of the logo: lines and curves, 2293 wide and 690 high.
+const LOGO: [&str; 4] = [
+    "M108 400L108 680L0 680L0 10L108 10L108 296L311 296L507 10L635 10L401 341L634 680L506 680L313 400Z",
+    "M853 10L853 680L745 680L745 10Z",
+    "M1484 583L1484 680L963 680L963 10L1071 10L1071 583Z",
+    "M1943 690Q1785 690 1690 596Q1594 501 1594 345Q1594 189 1690 95Q1785 0 1943 0Q2102 0 2198 94Q2293 188 2293 345Q2293 502 2198 596Q2102 690 1943 690ZM1766 528Q1823 586 1943 586Q2063 586 2121 528Q2179 469 2179 345Q2179 220 2121 162Q2063 103 1943 103Q1823 103 1766 162Q1708 220 1708 345Q1708 470 1766 528Z",
+];
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Font {
+    Regular,
+    Bold,
+    Italic,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Align {
@@ -78,7 +100,6 @@ fn wrap(s: &str, size: f64, width: f64) -> Vec<String> {
 }
 
 pub struct Page {
-    size: (f64, f64),
     ops: String,
 }
 
@@ -94,36 +115,46 @@ impl Page {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn text(
-        &mut self,
-        x: f64,
-        y: f64,
-        size: f64,
-        bold: bool,
-        color: u32,
-        align: Align,
-        s: &str,
-    ) {
-        let x = match align {
+    pub fn text(&mut self, x: f64, y: f64, size: f64, font: Font, align: Align, s: &str) {
+        let bold = font == Font::Bold;
+        let mut x = match align {
             Align::Left => x,
             Align::Center => x - text_width(s, size, bold) / 2.0,
             Align::Right => x - text_width(s, size, bold),
         };
-        let text = escape(s);
-        self.color(color, "rg");
-        let font = if bold { "F2" } else { "F1" };
-        let y = self.size.1 - y;
-        let _ = writeln!(
-            self.ops,
-            "BT /{font} {size} Tf {x:.2} {y:.2} Td ({text}) Tj ET"
-        );
+        let font = match font {
+            Font::Regular => "F1",
+            Font::Bold => "F2",
+            Font::Italic => "F3",
+        };
+        for part in s.split_inclusive(BLOCK) {
+            let (visible, hidden) = match part.strip_suffix(BLOCK) {
+                Some(v) => (v, true),
+                None => (part, false),
+            };
+            if !visible.is_empty() {
+                self.color(BLACK, "rg");
+                let text = escape(visible);
+                let _ = writeln!(
+                    self.ops,
+                    "BT /{font} {size} Tf {x:.2} {:.2} Td ({text}) Tj ET",
+                    A4.1 - y
+                );
+                x += text_width(visible, size, bold);
+            }
+            if hidden {
+                let width = text_width("\u{2588}", size, bold);
+                // A little wider, so that no gaps show between neighbours.
+                self.rect(x, y - size * 0.78, width + 0.3, size, BLACK);
+                x += width;
+            }
+        }
     }
 
     /// Text rotated to read upwards, centered on `y`.
     fn vertical_text(&mut self, x: f64, y: f64, size: f64, s: &str) {
         self.color(BLACK, "rg");
-        let y = self.size.1 - y - text_width(s, size, false) / 2.0;
+        let y = A4.1 - y - text_width(s, size, false) / 2.0;
         let text = escape(s);
         let _ = writeln!(
             self.ops,
@@ -133,7 +164,7 @@ impl Page {
 
     fn rect(&mut self, x: f64, y: f64, w: f64, h: f64, fill: u32) {
         self.color(fill, "rg");
-        let y = self.size.1 - y - h;
+        let y = A4.1 - y - h;
         let _ = writeln!(self.ops, "{x:.2} {y:.2} {w:.2} {h:.2} re f");
     }
 
@@ -145,15 +176,55 @@ impl Page {
         let _ = write!(self.ops, "{width} w 1 j ");
         for (i, (x, y)) in points.iter().enumerate() {
             let op = if i == 0 { "m" } else { "l" };
-            let _ = write!(self.ops, "{x:.2} {:.2} {op} ", self.size.1 - y);
+            let _ = write!(self.ops, "{x:.2} {:.2} {op} ", A4.1 - y);
         }
         self.ops.push_str("S\n");
     }
 
-    /// Colored labels, right-aligned at `x`.
+    /// A framed rectangle without filling.
+    fn frame(&mut self, x: f64, y: f64, w: f64, h: f64) {
+        let (r, b) = (x + w, y + h);
+        self.path(&[(x, y), (r, y), (r, b), (x, b), (x, y)], BLACK, 0.8);
+    }
+
+    /// Fills the outlines of the logo, `w` wide.
+    fn logo(&mut self, x: f64, y: f64, w: f64) {
+        let scale = w / 2293.0;
+        self.color(BLACK, "rg");
+        for letter in LOGO {
+            let mut at = (0.0, 0.0);
+            for (op, points) in commands(letter) {
+                let points: Vec<(f64, f64)> = points
+                    .iter()
+                    .map(|p| (x + p.0 * scale, A4.1 - y - p.1 * scale))
+                    .collect();
+                let _ = match (op, &points[..]) {
+                    ('M', [p]) => writeln!(self.ops, "{:.3} {:.3} m", p.0, p.1),
+                    ('L', [p]) => writeln!(self.ops, "{:.3} {:.3} l", p.0, p.1),
+                    // PDF only has cubic curves.
+                    ('Q', [c, p]) => {
+                        let near = |e: (f64, f64)| {
+                            (e.0 + (c.0 - e.0) * 2.0 / 3.0, e.1 + (c.1 - e.1) * 2.0 / 3.0)
+                        };
+                        let (a, b) = (near(at), near(*p));
+                        writeln!(
+                            self.ops,
+                            "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c",
+                            a.0, a.1, b.0, b.1, p.0, p.1
+                        )
+                    }
+                    _ => writeln!(self.ops, "h"),
+                };
+                at = points.last().copied().unwrap_or(at);
+            }
+            self.ops.push_str("f*\n");
+        }
+    }
+
+    /// Labels with their shade, right-aligned at `x`.
     pub fn legend(&mut self, mut x: f64, y: f64, items: &[(&str, u32)]) {
         for (label, color) in items.iter().rev() {
-            self.text(x, y, 8.0, false, BLACK, Align::Right, label);
+            self.text(x, y, 8.0, Font::Regular, Align::Right, label);
             x -= text_width(label, 8.0, false) + 12.0;
             self.rect(x, y - 6.5, 8.0, 7.0, *color);
             x -= 12.0;
@@ -186,13 +257,13 @@ impl Page {
         for (v, label) in ticks(0.0, ax.max, step) {
             let y = ax.point(ax.x.0, v).1;
             self.path(&[(x0, y), (x0 + w, y)], GRID, 0.5);
-            self.text(x0 - 5.0, y + 2.8, 8.0, false, BLACK, Align::Right, &label);
+            self.text(x0 - 5.0, y + 2.8, 8.0, Font::Regular, Align::Right, &label);
         }
         let step = nice_step((x_range.1 - x_range.0) / 9.0).max(x_range.2);
         for (v, label) in ticks(x_range.0, x_range.1, step) {
             let x = ax.point(v, 0.0).0;
             self.path(&[(x, y0 + h), (x, y0 + h + 3.0)], GRAY, 0.6);
-            self.text(x, y0 + h + 12.0, 8.0, false, BLACK, Align::Center, &label);
+            self.text(x, y0 + h + 12.0, 8.0, Font::Regular, Align::Center, &label);
         }
         self.path(&[(x0, y0), (x0, y0 + h), (x0 + w, y0 + h)], GRAY, 0.8);
         let mid = x0 + w / 2.0;
@@ -200,14 +271,34 @@ impl Page {
             mid,
             y0 + h + 25.0,
             8.5,
-            false,
-            BLACK,
+            Font::Regular,
             Align::Center,
             x_label,
         );
         self.vertical_text(x0 - 48.0, y0 + h / 2.0, 8.5, y_label);
         ax
     }
+}
+
+/// The commands of an outline with their points.
+fn commands(outline: &str) -> Vec<(char, Vec<(f64, f64)>)> {
+    let mut out = Vec::new();
+    let mut rest = outline;
+    while let Some(op) = rest.chars().next() {
+        let end = rest[1..]
+            .find(|c: char| c.is_ascii_uppercase())
+            .map_or(rest.len(), |i| i + 1);
+        let n: Vec<f64> = rest[1..end]
+            .split_ascii_whitespace()
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        out.push((
+            op,
+            n.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect(),
+        ));
+        rest = &rest[end..];
+    }
+    out
 }
 
 /// 1, 2 or 5 times a power of ten, at least `raw`.
@@ -260,16 +351,26 @@ impl Axes {
         }
     }
 
-    pub fn vertical(&self, page: &mut Page, x: f64, color: u32) {
+    /// A line with its label `row` text lines below the top.
+    pub fn vertical(&self, page: &mut Page, x: f64, row: usize, label: &str) {
         let points = [self.point(x, 0.0), self.point(x, self.max)];
-        page.path(&points, color, 1.2);
+        page.path(&points, BLACK, 1.0);
+        let (x, top) = points[1];
+        let y = top + 10.0 + 12.0 * row as f64;
+        let align = if x > (LEFT + RIGHT) / 2.0 {
+            Align::Right
+        } else {
+            Align::Left
+        };
+        let gap = if align == Align::Right { -4.0 } else { 4.0 };
+        page.text(x + gap, y, 8.0, Font::Bold, align, label);
     }
 
     /// Shades an x range; draw it before the data.
     pub fn shade(&self, page: &mut Page, from: f64, to: f64) {
         let (left, top) = self.point(from, self.max);
         let (right, bottom) = self.point(to, 0.0);
-        page.rect(left, top, right - left, bottom - top, HEADER);
+        page.rect(left, top, right - left, bottom - top, SHADE);
     }
 }
 
@@ -298,11 +399,37 @@ pub struct Pdf {
 }
 
 impl Pdf {
-    pub fn page(&self, size: (f64, f64)) -> Page {
-        Page {
-            size,
-            ops: String::new(),
+    /// A page with the header, its number and a heading.
+    pub fn page(&self, heading: &str) -> Page {
+        const TOP: f64 = 35.5;
+        const HEIGHT: f64 = 50.0;
+        let mut p = self.layer();
+        p.frame(LEFT, TOP, RIGHT - LEFT, HEIGHT);
+        for x in [134.7, 454.0] {
+            p.path(&[(x, TOP), (x, TOP + HEIGHT)], BLACK, 0.8);
         }
+        p.logo(74.5, 54.0, 42.5);
+        let date = chrono::Local::now().format("%d/%m/%Y").to_string();
+        for (x, y, font, text) in [
+            (294.3, 64.5, Font::Bold, "Kilocore Performance Report"),
+            (496.1, 52.5, Font::Regular, "Executed on:"),
+            (496.1, 77.5, Font::Bold, &date),
+            (
+                297.5,
+                790.0,
+                Font::Regular,
+                &(self.pages.len() + 1).to_string(),
+            ),
+        ] {
+            p.text(x, y, 11.0, font, Align::Center, text);
+        }
+        p.text(LEFT, HEADING, 11.0, Font::Bold, Align::Left, heading);
+        p
+    }
+
+    /// Something to draw on that is not a page of its own.
+    pub fn layer(&self) -> Page {
+        Page { ops: String::new() }
     }
 
     pub fn add(&mut self, page: Page) {
@@ -310,9 +437,9 @@ impl Pdf {
     }
 
     fn render(&self) -> Vec<u8> {
-        // Objects: 1 catalog, 2 page tree, 3 and 4 fonts, then page and contents pairs.
+        // Objects: 1 catalog, 2 page tree, 3 to 5 fonts, then page and contents pairs.
         let kids: Vec<String> = (0..self.pages.len())
-            .map(|i| format!("{} 0 R", 5 + 2 * i))
+            .map(|i| format!("{} 0 R", 6 + 2 * i))
             .collect();
         let font = |name| {
             format!(
@@ -328,14 +455,15 @@ impl Pdf {
             ),
             font("Helvetica"),
             font("Helvetica-Bold"),
+            font("Helvetica-Oblique"),
         ];
         for (i, p) in self.pages.iter().enumerate() {
             objects.push(format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Contents {} 0 R \
-                 /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> >>",
-                p.size.0,
-                p.size.1,
-                6 + 2 * i
+                 /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> >>",
+                A4.0,
+                A4.1,
+                7 + 2 * i
             ));
             objects.push(format!(
                 "<< /Length {} >>\nstream\n{}endstream",
@@ -367,20 +495,50 @@ impl Pdf {
     }
 }
 
-pub fn title_page(pdf: &mut Pdf, title: &str, subtitle: &str, info: &[(String, String)]) {
-    let mut p = pdf.page(A4);
-    p.text(48.0, 84.0, 24.0, true, ACCENT, Align::Left, title);
-    p.text(48.0, 110.0, 11.0, false, GRAY, Align::Left, subtitle);
-    let now = chrono::Local::now().format("Generated %Y-%m-%d %H:%M:%S");
-    p.text(48.0, 130.0, 9.0, false, GRAY, Align::Left, &now.to_string());
-    let mut y = 180.0;
+/// The first page: what was measured, and on which machine.
+pub fn title_page(pdf: &mut Pdf, info: &[(&str, String)]) {
+    let mut p = pdf.page("");
+    let intro = "The following benchmark has been performed on this machine";
+    p.text(297.5, HEADING, 11.0, Font::Italic, Align::Center, intro);
+    let mut y = 133.0;
     for (k, v) in info {
-        p.text(48.0, y, 10.0, true, BLACK, Align::Left, k);
-        for line in wrap(v, 10.0, 400.0) {
-            p.text(150.0, y, 10.0, false, BLACK, Align::Left, &line);
-            y += 14.0;
+        p.text(LEFT, y, 11.0, Font::Bold, Align::Left, k);
+        for (i, line) in wrap(v, 10.0, RIGHT - 190.0).iter().enumerate() {
+            y += if i > 0 { 13.0 } else { 0.0 };
+            p.text(190.0, y, 10.0, Font::Regular, Align::Left, line);
         }
-        y += 9.0;
+        y += 22.7;
+    }
+    y += 4.0;
+    p.frame(LEFT, y, RIGHT - LEFT, 38.0);
+    let note = [
+        &[
+            (
+                Font::Regular,
+                "Note that every machine is unique and results ",
+            ),
+            (Font::Bold, "may vary"),
+            (Font::Regular, ". Kilocore is still in "),
+            (Font::Bold, "active"),
+        ][..],
+        &[
+            (Font::Bold, "development"),
+            (Font::Regular, " and bugs/errors may occur"),
+        ],
+    ];
+    for (i, line) in note.into_iter().enumerate() {
+        let mut x = LEFT + 8.0;
+        for (font, text) in line {
+            p.text(
+                x,
+                y + 14.5 + 14.8 * i as f64,
+                11.0,
+                *font,
+                Align::Left,
+                text,
+            );
+            x += text_width(text, 11.0, *font == Font::Bold);
+        }
     }
     pdf.add(p);
 }
@@ -388,32 +546,31 @@ pub fn title_page(pdf: &mut Pdf, title: &str, subtitle: &str, info: &[(String, S
 /// Heading, column names, rows.
 pub type Section<'a> = (&'a str, &'a [&'a str], Vec<Vec<String>>);
 
-/// Tables stacked from top to bottom. The first column is a left-aligned label.
-pub fn table_page(pdf: &mut Pdf, title: &str, sections: &[Section<'_>]) {
-    const ROW: f64 = 18.5;
-    let (left, width) = (48.0, 500.0);
-    let mut p = pdf.page(A4);
-    p.text(left, 52.0, 16.0, true, ACCENT, Align::Left, title);
-    let mut y = 85.0;
+/// Draws tables below the heading and returns where they end. The first column is a
+/// left-aligned label.
+pub fn tables(p: &mut Page, sections: &[Section<'_>]) -> f64 {
+    const ROW: f64 = 17.5;
+    let (left, width) = (LEFT, RIGHT - LEFT);
+    let mut y = HEADING + 26.0;
     for (heading, cols, rows) in sections {
-        p.text(left, y, 11.0, true, BLACK, Align::Left, heading);
-        y += 9.0;
-        let first = width * if cols.len() > 2 { 0.40 } else { 0.45 };
+        p.text(left, y, 10.0, Font::Bold, Align::Left, heading);
+        y += 8.0;
+        let first = width * if cols.len() > 2 { 0.36 } else { 0.45 };
         let rest = (width - first) / (cols.len() - 1).max(1) as f64;
         let bottom = y + ROW * (rows.len() + 1) as f64;
-        p.rect(left, y, width, ROW, HEADER);
+        p.rect(left, y, width, ROW, SHADE);
         for i in 0..=rows.len() + 1 {
             let y = y + ROW * i as f64;
-            p.path(&[(left, y), (left + width, y)], GRID, 0.6);
+            p.path(&[(left, y), (left + width, y)], GRAY, 0.5);
         }
         for i in 0..=cols.len() {
             let x = match i {
                 0 => left,
                 i => left + first + rest * (i - 1) as f64,
             };
-            p.path(&[(x, y), (x, bottom)], GRID, 0.6);
+            p.path(&[(x, y), (x, bottom)], GRAY, 0.5);
         }
-        let mut row = |cells: &mut dyn Iterator<Item = &str>, bold: bool| {
+        let mut row = |cells: &mut dyn Iterator<Item = &str>, font: Font| {
             for (i, cell) in cells.enumerate() {
                 let (x, align, room) = if i == 0 {
                     (left + 5.0, Align::Left, first)
@@ -421,18 +578,25 @@ pub fn table_page(pdf: &mut Pdf, title: &str, sections: &[Section<'_>]) {
                     (left + first + rest * i as f64 - 5.0, Align::Right, rest)
                 };
                 // Shrink what does not fit instead of drawing over the next cell.
-                let fit = (room - 8.0) / text_width(cell, 9.0, bold).max(1.0);
+                let fit = (room - 8.0) / text_width(cell, 9.0, font == Font::Bold).max(1.0);
                 let size = (9.0 * fit.min(1.0) * 100.0).floor() / 100.0;
-                p.text(x, y + 12.5, size, bold, BLACK, align, cell);
+                p.text(x, y + 12.0, size, font, align, cell);
             }
             y += ROW;
         };
-        row(&mut cols.iter().copied(), true);
+        row(&mut cols.iter().copied(), Font::Bold);
         for r in rows {
-            row(&mut r.iter().map(String::as_str), false);
+            row(&mut r.iter().map(String::as_str), Font::Regular);
         }
-        y += 38.0;
+        y += 28.0;
     }
+    y
+}
+
+/// A page with only tables.
+pub fn table_page(pdf: &mut Pdf, heading: &str, sections: &[Section<'_>]) {
+    let mut p = pdf.page(heading);
+    tables(&mut p, sections);
     pdf.add(p);
 }
 
@@ -452,22 +616,17 @@ mod tests {
     #[test]
     fn offsets_in_the_cross_reference_table_are_right() {
         let mut pdf = Pdf::default();
-        title_page(
-            &mut pdf,
-            "T (1)",
-            "caf\u{e9} \u{2192}",
-            &[("k".into(), "v".into())],
-        );
+        title_page(&mut pdf, &[("k", format!("v{HIDDEN}"))]);
         table_page(
             &mut pdf,
-            "t",
+            "T (1) caf\u{e9} \u{2192}",
             &[("h", &["a", "b"], vec![vec!["1".into(), "2".into()]])],
         );
         let bytes = pdf.render();
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("T \\(1\\)") && text.contains("caf\\351 ?"));
         let table = &text[text.rfind("\nxref\n").unwrap()..];
-        for (i, line) in table.lines().skip(4).take(8).enumerate() {
+        for (i, line) in table.lines().skip(4).take(9).enumerate() {
             let at: usize = line[..10].parse().unwrap();
             assert!(
                 text[at..].starts_with(&format!("{} 0 obj", i + 1)),

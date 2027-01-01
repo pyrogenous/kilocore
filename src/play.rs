@@ -263,6 +263,8 @@ struct Session<'a> {
     /// The last teleport, and the one the client has not confirmed yet.
     teleports: i32,
     teleport: Option<i32>,
+    /// Chunks in view that the client does not have yet, nearest first.
+    missing: VecDeque<ChunkPos>,
 }
 
 impl Session<'_> {
@@ -407,17 +409,12 @@ impl Session<'_> {
         self.conn.queue(self.body.as_bytes());
     }
 
-    /// Sends the chunks of the square around `center` that are not in the square
-    /// around `old` (all of them when `old` is `None`), nearest first, and forgets
-    /// the ones that left the view.
-    async fn stream_chunks(
-        &mut self,
-        old: Option<(i32, i32)>,
-        center: (i32, i32),
-    ) -> io::Result<()> {
+    /// Moves the view to the square around `center` from the one around `old`, if there
+    /// was one: forgets the chunks that left it and puts the new ones on the list.
+    fn look_at(&mut self, old: Option<ChunkPos>, center: ChunkPos) {
         let r = self.s.view_distance;
-        let inside =
-            |c: (i32, i32), (x, z): (i32, i32)| (x - c.0).abs() <= r && (z - c.1).abs() <= r;
+        let away = |c: ChunkPos, (x, z): ChunkPos| (x - c.0).abs().max((z - c.1).abs());
+        let inside = |c: ChunkPos, at: ChunkPos| away(c, at) <= r;
 
         pkt::chunk_center(&mut self.body, self.v, center.0, center.1);
         self.conn.queue(self.body.as_bytes());
@@ -430,33 +427,73 @@ impl Session<'_> {
                     }
                 }
             }
+        } else {
+            self.missing.clear();
         }
 
-        pkt::chunk_batch_start(&mut self.body, self.v);
-        self.conn.queue(self.body.as_bytes());
+        self.missing.retain(|at| inside(center, *at));
+        let all = (center.0 - r..=center.0 + r)
+            .flat_map(|x| (center.1 - r..=center.1 + r).map(move |z| (x, z)));
+        let new = all.filter(|at| !old.is_some_and(|o| inside(o, *at)));
+        self.missing.extend(new);
         // Rings of growing distance: the player's own chunk first.
-        let new: Vec<ChunkPos> = (0..=r)
-            .flat_map(|ring| {
-                let side = -ring..=ring;
-                side.clone()
-                    .flat_map(move |x| side.clone().map(move |z| (x, z)))
-                    .filter(move |(x, z)| x.abs().max(z.abs()) == ring)
-                    .map(|(x, z)| (center.0 + x, center.1 + z))
-                    .filter(|at| !old.is_some_and(|o| inside(o, *at)))
-            })
-            .collect();
-        for &at in &new {
+        let missing = self.missing.make_contiguous();
+        missing.sort_by_key(|at| away(center, *at));
+        for &at in &self.missing {
             if self.world.ready(self.v, at).is_none() {
                 self.maker.request(self.v, at);
             }
         }
-        let (mut sent, mut batch) = (0, VecDeque::new());
-        for at in new {
-            self.queue_chunk(at, &mut batch).await?;
+    }
+
+    /// Waits until the next missing chunk can be sent; forever if there is none.
+    fn next_chunk(&self) -> impl Future<Output = ()> + use<> {
+        let next = self.missing.front().map(|&at| {
+            let ready = self.world.ready(self.v, at).is_some();
+            (!ready).then(|| self.maker.request(self.v, at))
+        });
+        async move {
+            match next {
+                // Closed when the packet is made.
+                Some(Some(done)) => drop(done.acquire().await),
+                Some(None) => {}
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    /// Sends the missing chunks that are ready, up to the first that is not.
+    async fn send_chunks(&mut self, batch: &mut VecDeque<Bytes>) -> io::Result<()> {
+        pkt::chunk_batch_start(&mut self.body, self.v);
+        self.conn.queue(self.body.as_bytes());
+        let mut sent = 0;
+        while let Some(&at) = self.missing.front() {
+            if !self.queue_ready(at) {
+                break;
+            }
+            self.missing.pop_front();
             sent += 1;
             if self.conn.pending() >= FLUSH_AT {
                 // What the others do in the meantime must not pile up. A change to a
                 // chunk not sent yet is part of it by the time it is queued.
+                self.send_outbox(batch).await?;
+            }
+        }
+        pkt::chunk_batch_finished(&mut self.body, self.v, sent);
+        self.conn.queue(self.body.as_bytes());
+        self.flush().await
+    }
+
+    /// Sends the whole square around `center`, for someone who just got there.
+    async fn stream_chunks(&mut self, center: ChunkPos) -> io::Result<()> {
+        self.look_at(None, center);
+        pkt::chunk_batch_start(&mut self.body, self.v);
+        self.conn.queue(self.body.as_bytes());
+        let (mut sent, mut batch) = (0, VecDeque::new());
+        while let Some(at) = self.missing.pop_front() {
+            self.queue_chunk(at, &mut batch).await?;
+            sent += 1;
+            if self.conn.pending() >= FLUSH_AT {
                 self.send_outbox(&mut batch).await?;
             }
         }
@@ -497,6 +534,7 @@ pub async fn run(
         member: None,
         teleports: 0,
         teleport: None,
+        missing: VecDeque::new(),
     };
     let result = play(&mut ses, peer, profile, settings).await;
     // Off the player list at once, not after waiting for the client to hang up.
@@ -534,11 +572,13 @@ async fn play(
         .and_then(|r| r.index_of("minecraft:overworld"))
         .ok_or_else(|| invalid("no overworld dimension type"))?;
     let entity_id = settings.players.next_entity_id();
+    let saved = settings.players.returning(profile.uuid).await;
+    let game_mode = saved.as_ref().map_or(s.game_mode, |p| p.mode);
     let mut join = JoinGame {
         entity_id,
         max_players: s.max_players,
         view_distance: s.view_distance,
-        game_mode: s.game_mode,
+        game_mode,
         dimension_type,
         dimension: "minecraft:overworld",
         sea_level: SEA_LEVEL,
@@ -552,6 +592,11 @@ async fn play(
     let world = ses.world.clone();
     let spawn = tokio::task::spawn_blocking(move || world.spawn()).await?;
     let mut player = Player::at(spawn);
+    if let Some(p) = &saved
+        && let Some(pos) = p.pos
+    {
+        (player.pos, player.rot) = (pos, p.rot);
+    }
     ses.teleport(&player);
     // Changes from here on may be missing in the chunks sent below; the hub looks.
     let seen = ses.world.revision();
@@ -559,7 +604,7 @@ async fn play(
     ses.conn.queue(ses.body.as_bytes());
     let started = Instant::now();
     let mut center = player.chunk();
-    ses.stream_chunks(None, center).await?;
+    ses.stream_chunks(center).await?;
     tracing::info!(
         "{} joined the world from {peer} ({} / protocol {}, {} chunks in {:?})",
         profile.name,
@@ -572,7 +617,7 @@ async fn play(
         Some(
             settings
                 .players
-                .join(entity_id, profile, v, s.game_mode, player.pose(), seen),
+                .join(entity_id, profile, v, game_mode, player.pose(), seen, saved),
         );
     // Blocks fallen since the last time on the ground.
     let mut fallen = 0.0f64;
@@ -586,6 +631,7 @@ async fn play(
     let mut batch = VecDeque::new();
 
     loop {
+        let next_chunk = ses.next_chunk();
         let Session {
             conn,
             member,
@@ -657,8 +703,10 @@ async fn play(
                         }
                         let now = player.chunk();
                         if now != center {
-                            ses.stream_chunks(Some(center), now).await?;
+                            // They come while the player goes on.
+                            ses.look_at(Some(center), now);
                             center = now;
+                            ses.flush().await?;
                         }
                     }
                     Ok(Serverbound::Chat(line)) => ses.say(line, false, &mut limit).await?,
@@ -680,7 +728,7 @@ async fn play(
                                 m.set_pose(player.pose());
                             }
                             center = player.chunk();
-                            ses.stream_chunks(None, center).await?;
+                            ses.stream_chunks(center).await?;
                             if let Some(m) = &ses.member {
                                 m.set_dead(false);
                                 m.act(Action::Respawn).await;
@@ -692,6 +740,7 @@ async fn play(
                 }
             }
             () = member.outbox.wait() => ses.send_outbox(&mut batch).await?,
+            () = next_chunk => ses.send_chunks(&mut batch).await?,
             _ = ticker.tick() => {
                 if let Some((_, sent)) = keep_alive {
                     if sent.elapsed() >= s.keep_alive_timeout {

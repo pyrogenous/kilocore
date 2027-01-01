@@ -6,7 +6,7 @@
 //! interval on its own connection; its latency is what a single client sees.
 
 use super::client::{self, Client, Target};
-use super::pdf::{self, Align, Pdf};
+use super::pdf::{self, Pdf};
 use super::server::{Sample, Sampler, Spec};
 use super::stats::{Summary, describe, fmt, percentile};
 use super::{Mode, Options};
@@ -227,6 +227,19 @@ pub struct Results {
 }
 
 impl Results {
+    /// For the website.
+    pub fn key_figures(&self) -> serde_json::Value {
+        serde_json::json!({
+            "seconds": self.config.duration_s,
+            "connections": self.config.concurrency,
+            "pingsPerSecond": self.throughput_rps,
+            "cpuPercent": self.load.cpu.mean,
+            "peakMiB": self.load.rss_mb.max,
+            "waitMs": self.probe_ms.p50,
+            "errors": self.error_count(),
+        })
+    }
+
     pub fn mode(&self) -> &'static str {
         self.config.mode
     }
@@ -373,7 +386,7 @@ fn run(root: &Path, o: &Options, mode: Mode, ctx: &Ctx) -> Result<Results> {
             .map_or_else(|| format!("attached pid {pid}"), |s| s.label.clone()),
         command: spec
             .as_ref()
-            .map_or_else(|| format!("{}:{}", o.host, o.port), Spec::command_line),
+            .map_or_else(|| pdf::HIDDEN.to_owned(), Spec::command_line),
         startup_ms,
         config: Config {
             mode: mode.name(),
@@ -520,7 +533,7 @@ fn tables(r: &Results, pdf: &mut Pdf) {
     ];
     pdf::table_page(
         pdf,
-        &format!("Load test: {}", c.mode),
+        &format!("Load performances: {}", c.mode),
         &[
             ("Summary", &["item", "value"], summary),
             (
@@ -549,16 +562,10 @@ fn tables(r: &Results, pdf: &mut Pdf) {
 
 fn timeline(r: &Results, pdf: &mut Pdf) {
     let tl = &r.timeline;
-    let mut p = pdf.page(pdf::A4);
-    p.text(
-        48.0,
-        45.0,
-        14.0,
-        true,
-        pdf::ACCENT,
-        Align::Left,
-        "Timeline (shaded: load phase)",
-    );
+    let mode = r.config.mode;
+    let mut p = pdf.page(&format!(
+        "Load performances: {mode}, over time (shaded: under load)"
+    ));
     let over = |v: &[f64]| {
         tl.t.iter()
             .copied()
@@ -573,16 +580,16 @@ fn timeline(r: &Results, pdf: &mut Pdf) {
         .collect();
     let end = tl.t.last().copied().unwrap_or(1.0).max(tl.load_end);
     let charts = [
-        ("requests / s", rps, pdf::ACCENT),
-        ("server CPU (% of 1 core)", over(&tl.cpu), pdf::RED),
-        ("server RSS (MiB)", over(&tl.rss_mb), pdf::GREEN),
-        ("server threads", over(&tl.threads), pdf::ORANGE),
+        ("requests / s", rps),
+        ("server CPU (% of 1 core)", over(&tl.cpu)),
+        ("server RSS (MiB)", over(&tl.rss_mb)),
+        ("server threads", over(&tl.threads)),
     ];
-    for (i, (label, points, color)) in charts.into_iter().enumerate() {
+    for (i, (label, points)) in charts.into_iter().enumerate() {
         let top = points.iter().map(|p| p.1).fold(0.0, f64::max) * 1.05;
-        let area = [105.0, 65.0 + 185.0 * i as f64, 440.0, 145.0];
+        let area = [110.0, 130.0 + 158.0 * i as f64, 428.0, 125.0];
         // Shade first, then draw the frame and its grid over it.
-        let mut shade = pdf.page(pdf::A4);
+        let mut shade = pdf.layer();
         let ax = shade.axes(area, (0.0, end, 0.0), top, "", "");
         ax.shade(&mut p, tl.load_start, tl.load_end);
         let x_label = if i == 3 {
@@ -591,7 +598,7 @@ fn timeline(r: &Results, pdf: &mut Pdf) {
             ""
         };
         let ax = p.axes(area, (0.0, end, 0.0), top, x_label, label);
-        ax.line(&mut p, &points, color, 1.4);
+        ax.line(&mut p, &points, pdf::BLACK, 1.2);
     }
     pdf.add(p);
 }
@@ -615,27 +622,20 @@ fn histogram(r: &Results, pdf: &mut Pdf) {
         .map(|(i, &n)| (min + (i as f64 + 0.5) * width, n as f64))
         .collect();
     let top = bars.iter().map(|b| b.1).fold(0.0, f64::max) * 1.05;
-    let mut p = pdf.page(pdf::A4_LANDSCAPE);
-    let title = format!(
-        "Closed-loop latency distribution, {} (up to p99.5)",
+    let mut p = pdf.page(&format!(
+        "Load performances: latency of {} (up to p99.5)",
         describe_mode(r.config.mode)
-    );
-    p.text(50.0, 45.0, 14.0, true, pdf::ACCENT, Align::Left, &title);
+    ));
     let range = (min, min + width * BINS as f64, 0.0);
-    let ax = p.axes([90.0, 85.0, 690.0, 420.0], range, top, "ms", "requests");
-    ax.bars(&mut p, &bars, width, pdf::ACCENT);
+    let ax = p.axes([110.0, 130.0, 428.0, 300.0], range, top, "ms", "requests");
+    ax.bars(&mut p, &bars, width, pdf::LIGHT);
     let s = &r.latency_ms;
-    let marks = [
-        ("p50", s.p50, pdf::GREEN),
-        ("p90", s.p90, pdf::ORANGE),
-        ("p99", s.p99, pdf::RED),
-    ];
-    for (_, v, color) in marks {
-        ax.vertical(&mut p, v, color);
+    for (i, (name, v)) in [("p50", s.p50), ("p90", s.p90), ("p99", s.p99)]
+        .into_iter()
+        .enumerate()
+    {
+        ax.vertical(&mut p, v, i, &format!("{name} = {v:.3} ms"));
     }
-    let labels = marks.map(|(n, v, c)| (format!("{n} = {v:.3} ms"), c));
-    let legend: Vec<_> = labels.iter().map(|(l, c)| (l.as_str(), *c)).collect();
-    p.legend(780.0, 72.0, &legend);
     pdf.add(p);
 }
 
@@ -669,7 +669,7 @@ fn compare_page(tcp: &Results, ping: &Results, persistent: &Results, pdf: &mut P
     protocol[1] += &format!(" ({}% of a ping)", fmt(100.0 * (p - t) / p.max(1e-9), 0));
     pdf::table_page(
         pdf,
-        "Load test: tcp vs ping vs persistent",
+        "Load performances: tcp vs ping vs persistent",
         &[
             (
                 "Modes side by side",

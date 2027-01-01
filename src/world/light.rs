@@ -139,7 +139,7 @@ impl Light {
 mod tests {
     use super::*;
     use crate::data::{BlockState, block};
-    use crate::world::{Biome, MIN_Y, Section};
+    use crate::world::{Biome, Biomes, MIN_Y, Section};
 
     fn at(l: &[[u8; 2048]], x: usize, y: i32, z: usize) -> u8 {
         let y = (y - MIN_Y) as usize;
@@ -151,7 +151,7 @@ mod tests {
     fn a_cave_with_an_opening_and_a_torch() {
         let mut c = Chunk {
             sections: [Section::AIR; SECTIONS],
-            biomes: [Biome::Plains; 16],
+            biomes: [const { Biomes::Uniform(Biome::PLAINS) }; SECTIONS],
         };
         c.sections[0] = Section::Uniform(block::STONE.state());
         // A tunnel three below the surface, open to the sky at x = 0.

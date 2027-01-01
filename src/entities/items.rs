@@ -36,6 +36,14 @@ pub struct Items {
     clock: u32,
 }
 
+/// An item as it is kept on disk.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SavedItem {
+    pub stack: ItemStack,
+    pub pos: [f64; 3],
+    pub age: u16,
+}
+
 /// Items that lie still are looked at only this often.
 const REST_TICKS: u16 = 20;
 
@@ -87,6 +95,24 @@ impl Items {
         removed
     }
 
+    pub fn saved(&self) -> Vec<SavedItem> {
+        (0..self.len())
+            .map(|i| SavedItem {
+                stack: self.stack[i],
+                pos: self.pos[i],
+                age: self.age[i],
+            })
+            .collect()
+    }
+
+    /// Puts back an item that was saved.
+    pub fn restore(&mut self, id: i32, item: SavedItem) {
+        self.spawn(id, item.stack, item.pos, [0.0; 3], 0);
+        if let Some(age) = self.age.last_mut() {
+            *age = item.age;
+        }
+    }
+
     /// The last item takes the index of the removed one.
     pub fn remove(&mut self, i: usize) {
         self.id.swap_remove(i);
@@ -116,6 +142,12 @@ impl Items {
         }
     }
 
+    /// Where items are that do not lie still.
+    pub fn moving(&self) -> impl Iterator<Item = [f64; 3]> {
+        let all = self.pos.iter().zip(&self.resting);
+        all.filter(|(_, resting)| !**resting).map(|(pos, _)| *pos)
+    }
+
     /// Moves everything by one tick. Items in chunks where `active` is false wait.
     pub fn tick(&mut self, world: &World, active: impl Fn(ChunkPos) -> bool) -> Ticked {
         let mut out = Ticked::default();
@@ -133,7 +165,7 @@ impl Items {
                 out.gone.push(i);
                 continue;
             }
-            if self.resting[i] {
+            if self.resting[i] || !world.in_memory(chunk_of(self.pos[i])) {
                 continue;
             }
             if !self.fall(world, i) {

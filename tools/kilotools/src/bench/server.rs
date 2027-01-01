@@ -1,6 +1,7 @@
 //! Launching the server under test and sampling its resources.
 
 use super::client::{self, Target};
+use super::pdf::HIDDEN;
 use super::{Options, World};
 use crate::sys;
 use crate::task::{Ctx, KillOnDrop};
@@ -89,7 +90,7 @@ impl Spec {
                 program: words.next().context("empty server command")?.into(),
                 args: words.collect(),
                 cwd: o.cwd.clone().unwrap_or_else(|| ".".into()),
-                label: cmd.to_owned(),
+                label: redact(split_command(cmd)?),
                 target: o.target(),
                 addr,
                 cpus,
@@ -142,12 +143,17 @@ impl Spec {
         Ok(spec)
     }
 
+    /// For the report, so without anything private.
     pub fn command_line(&self) -> String {
         let program = self.program.display().to_string();
-        std::iter::once(program)
-            .chain(self.args.iter().cloned())
-            .collect::<Vec<_>>()
-            .join(" ")
+        redact(std::iter::once(program).chain(self.args.iter().cloned()))
+    }
+
+    /// What the server calls itself with `--version`. Only for Kilocore.
+    pub fn version(program: &Path) -> Option<String> {
+        let out = Command::new(program).arg("--version").output().ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        Some(version_in(&text)?.to_owned())
     }
 
     pub fn launch(&self, ctx: &Ctx) -> Result<KillOnDrop> {
@@ -226,6 +232,37 @@ pub struct Ready {
 
 fn accepts(addr: &SocketAddr, timeout: Duration) -> bool {
     TcpStream::connect_timeout(addr, timeout).is_ok()
+}
+
+/// Joins the words of a command line, without what reports must not show: folders, which
+/// often have a user name in them, addresses, and the values of secrets.
+fn redact(words: impl IntoIterator<Item = String>) -> String {
+    let secret = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        ["password", "passwd", "secret", "token", "key", "auth"]
+            .iter()
+            .any(|s| name.contains(s))
+    };
+    let mut hide_next = false;
+    let mut out = Vec::new();
+    for word in words {
+        let (name, value) = match word.split_once('=') {
+            Some((n, v)) => (format!("{n}="), v),
+            None => (String::new(), word.as_str()),
+        };
+        let value = if hide_next || (!name.is_empty() && secret(&name)) {
+            HIDDEN.to_owned()
+        } else if let Some(at) = value.rfind(['/', '\\']) {
+            format!("{HIDDEN}{}", &value[at..])
+        } else if value.parse::<std::net::IpAddr>().is_ok() || value.contains('@') {
+            HIDDEN.to_owned()
+        } else {
+            value.to_owned()
+        };
+        hide_next = name.is_empty() && word.starts_with('-') && secret(&word);
+        out.push(name + &value);
+    }
+    out.join(" ")
 }
 
 /// Splits a command line at spaces outside quotes. Backslashes are kept as they are,
@@ -309,9 +346,26 @@ impl Sampler {
     }
 }
 
+/// The version in `kilocore 1.2.3 (platform)`.
+fn version_in(text: &str) -> Option<&str> {
+    text.split_whitespace()
+        .find(|w| w.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_version_is_found_among_the_rest() {
+        let of = |text| version_in(text);
+        assert_eq!(
+            of("kilocore 0.3.0 (x86_64-pc-windows-msvc)\n"),
+            Some("0.3.0")
+        );
+        assert_eq!(of("kilocore 0.4.0-nightly.2"), Some("0.4.0-nightly.2"));
+        assert_eq!(of("something else"), None);
+    }
 
     #[test]
     fn splits_commands() {
@@ -327,5 +381,19 @@ mod tests {
             ]
         );
         assert!(split_command("a \"b").is_err());
+    }
+
+    #[test]
+    fn reports_show_nothing_private() {
+        let words = |s: &str| redact(split_command(s).unwrap());
+        assert_eq!(
+            words(r"C:\Users\Jane\target\kilocore.exe --config C:\Users\Jane\server.toml"),
+            format!(r"{HIDDEN}\kilocore.exe --config {HIDDEN}\server.toml")
+        );
+        assert_eq!(
+            words("java -Xmx1G -Drcon.password=abc -Ddir=/home/jane/x --token abc nogui"),
+            format!("java -Xmx1G -Drcon.password={HIDDEN} -Ddir={HIDDEN}/x --token {HIDDEN} nogui")
+        );
+        assert_eq!(words("--bind 10.1.2.3"), format!("--bind {HIDDEN}"));
     }
 }

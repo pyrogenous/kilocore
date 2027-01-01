@@ -40,7 +40,7 @@ async fn serve_world(max: i32, mode: GameMode, world: &config::World) -> Server 
     .unwrap();
     let shared = Arc::new(Shared {
         status: StatusCache::build(&status).unwrap(),
-        login: LoginSettings::new(&login, world, play),
+        login: LoginSettings::new(&login, world, play).unwrap(),
         timeout: Duration::from_secs(5),
     });
     let players = shared.login.players.clone();
@@ -415,7 +415,8 @@ fn packed(p: BlockPos) -> i64 {
 #[tokio::test]
 async fn survival_in_a_generated_world() {
     let world = config::World {
-        seed: 7,
+        seed: config::Seed(7),
+        folder: new_folder(),
         operators: vec!["admin".into()],
         ..Default::default()
     };

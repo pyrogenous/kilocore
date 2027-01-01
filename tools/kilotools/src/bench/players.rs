@@ -67,6 +67,8 @@ struct Player {
     buf: Vec<u8>,
     out: Vec<u8>,
     compressed: bool,
+    /// Where the server placed them.
+    place: [f64; 3],
 }
 
 /// One packet in the buffer: where its body starts and ends. The id is `None` when it
@@ -155,6 +157,7 @@ impl Player {
             buf: Vec::with_capacity(16 * 1024),
             out: Vec::new(),
             compressed: false,
+            place: [0.0; 3],
         };
         let (v, ids) = (job.v, &job.v.data.ids);
         let mut hello = Vec::new();
@@ -201,6 +204,9 @@ impl Player {
             let (id, body) = p.next().await?;
             if id == ids.player_position {
                 let (teleport, n) = read_varint(&body)?.ok_or_else(|| bad("empty teleport"))?;
+                for (place, b) in p.place.iter_mut().zip(body[n..].as_chunks::<8>().0) {
+                    *place = f64::from_be_bytes(*b);
+                }
                 let mut accept = Vec::new();
                 varint(teleport, &mut accept);
                 if v.layout.teleport_ack_has_position {
@@ -260,6 +266,7 @@ impl Player {
     /// Walks in a circle around the spawn and chats until told to stop.
     async fn play(mut self, job: &Job, index: usize) -> std::io::Result<Vec<f64>> {
         let ids = &job.v.data.ids;
+        let [x, y, z] = self.place;
         let mut latency = Vec::new();
         let mut step = tokio::time::interval(STEP);
         step.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -283,7 +290,7 @@ impl Player {
                     angle += 0.216 / radius; // walking speed: 4.3 blocks per second
                     let (sin, cos) = angle.sin_cos();
                     let mut m = Vec::with_capacity(33);
-                    for c in [0.5 + radius * cos, -60.0, 0.5 + radius * sin] {
+                    for c in [x + radius * cos, y, z + radius * sin] {
                         m.extend_from_slice(&c.to_be_bytes());
                     }
                     let yaw = (angle.to_degrees() % 360.0) as f32;
@@ -307,6 +314,21 @@ impl Player {
             }
         }
         Ok(latency)
+    }
+}
+
+impl Results {
+    /// For the website.
+    pub fn key_figures(&self) -> serde_json::Value {
+        serde_json::json!({
+            "players": self.players,
+            "seconds": self.duration_s,
+            "cpuPercent": self.cpu_pct.mean,
+            "peakMiB": self.rss_peak_mb,
+            "packetsPerSecond": self.packets_per_s,
+            "chatMs": self.chat_latency_ms.p50,
+            "lost": self.lost.values().sum::<usize>(),
+        })
     }
 }
 
@@ -569,7 +591,10 @@ pub fn render(all: &[Results], pdf: &mut Pdf) {
         ];
         pdf::table_page(
             pdf,
-            &format!("Players, {} s each, all in sight", fmt(first.duration_s, 0)),
+            &format!(
+                "Player performances: {} s each, all in sight",
+                fmt(first.duration_s, 0)
+            ),
             &[
                 ("Load", &columns, load),
                 ("Memory, RSS (MiB)", &columns, memory),

@@ -489,7 +489,9 @@ const SOIL: u8 = 64;
 const GRAVITY: u8 = 128;
 
 /// Renders `tables.rs`; `log` hears about loot features that were left out.
-pub fn render(input: &Input, log: &mut dyn FnMut(String)) -> Result<String> {
+/// The Rust tables, and the names behind the numbers in them: one line each for blocks,
+/// items, properties and property values, separated by spaces.
+pub fn render(input: &Input, log: &mut dyn FnMut(String)) -> Result<(String, String)> {
     let blocks = parse_blocks(input)?;
     let tag = |registry: &str, name: &str| -> Result<HashSet<i64>> {
         Ok(input
@@ -885,7 +887,15 @@ pub fn render(input: &Input, log: &mut dyn FnMut(String)) -> Result<String> {
         items.len(),
         drops.len()
     ));
-    Ok(s)
+    let line = |list: &mut dyn Iterator<Item = &str>| {
+        let names: Vec<&str> = list.map(short).collect();
+        names.join(" ") + "\n"
+    };
+    let names = line(&mut blocks.iter().map(|b| b.name.as_str()))
+        + &line(&mut items.iter().map(|i| i.name.as_str()))
+        + &line(&mut props.iter().map(String::as_str))
+        + &line(&mut values.iter().map(String::as_str));
+    Ok((s, names))
 }
 
 /// A name in an older version that looks closest to one it does not have.

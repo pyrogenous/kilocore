@@ -4,18 +4,30 @@
 //   B id name item hardness needsTool replaceable friction randomTicks classes
 //   S blockId stateId opacity light flags fluid shape      (consecutive equal states are merged)
 //   I id name block wallBlock
+//
+// A second file has what world generation needs:
+//
+//   C biome, then lowest and highest temperature, humidity, continentalness, erosion, depth,
+//     weirdness and offset
+//   F two hexadecimal digits per block state: 1 solid, 2 to 64 sturdy sides in the order of
+//     Direction, 128 a full cube to bump into
 
+import com.mojang.datafixers.util.Pair;
 import java.io.PrintWriter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.Climate;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
@@ -50,6 +62,35 @@ public class Extract {
         if (s.isFaceSturdy(NONE, BlockPos.ZERO, Direction.UP)) f |= 4;
         if (s.isFaceSturdy(NONE, BlockPos.ZERO, Direction.NORTH)) f |= 8;
         return f;
+    }
+
+    static void climates(PrintWriter out) throws ReflectiveOperationException {
+        Class<?> c = Class.forName("net.minecraft.world.level.biome.OverworldBiomeBuilder");
+        var make = c.getDeclaredConstructor();
+        make.setAccessible(true);
+        var add = c.getDeclaredMethod("addBiomes", Consumer.class);
+        add.setAccessible(true);
+        Consumer<Pair<Climate.ParameterPoint, ResourceKey<Biome>>> line = p -> {
+            Climate.ParameterPoint at = p.getFirst();
+            StringBuilder b = new StringBuilder("C\t" + p.getSecond().identifier().getPath());
+            for (Climate.Parameter r : List.of(at.temperature(), at.humidity(), at.continentalness(),
+                    at.erosion(), at.depth(), at.weirdness()))
+                b.append('\t').append(r.min()).append('\t').append(r.max());
+            out.println(b.append('\t').append(at.offset()).append('\t').append(at.offset()));
+        };
+        add.invoke(make.newInstance(), line);
+    }
+
+    static void states(PrintWriter out) {
+        StringBuilder b = new StringBuilder("F\t");
+        for (BlockState s : Block.BLOCK_STATE_REGISTRY) {
+            int f = s.isSolid() ? 1 : 0;
+            for (Direction d : Direction.values())
+                if (s.isFaceSturdy(NONE, BlockPos.ZERO, d)) f |= 2 << d.ordinal();
+            if (s.isCollisionShapeFullBlock(NONE, BlockPos.ZERO)) f |= 128;
+            b.append(String.format("%02x", f));
+        }
+        out.println(b);
     }
 
     public static void main(String[] args) throws Exception {
@@ -93,6 +134,10 @@ public class Extract {
                 out.println(String.join("\t", "I", "" + BuiltInRegistries.ITEM.getId(i),
                         "" + BuiltInRegistries.ITEM.getKey(i), "" + block, "" + wall));
             }
+        }
+        try (PrintWriter out = new PrintWriter(args[1], "UTF-8")) {
+            climates(out);
+            states(out);
         }
         System.exit(0);
     }

@@ -7,6 +7,7 @@
 //! Recipes, entities and block entities get their own generated tables next to this one
 //! when the systems that use them arrive.
 
+mod names;
 #[rustfmt::skip]
 mod tables;
 
@@ -261,6 +262,10 @@ const fn i(
 }
 
 impl BlockId {
+    pub fn all() -> impl Iterator<Item = Self> {
+        (0..BLOCKS.len() as u16).map(Self)
+    }
+
     fn info(self) -> &'static BlockInfo {
         &BLOCKS[self.0 as usize]
     }

@@ -4,16 +4,16 @@ description: How fast Kilocore starts, how much memory it uses, and how to measu
 
 # Performance
 
-Being light is the point of Kilocore, so we measure it. These numbers come from the benchmark that is part of the project, run on 30 December 2026:
+Being light is the point of Kilocore, so we measure it. These numbers come from the benchmark that is part of the project, run on 1 January 2027. The full reports of this and earlier versions are on our [benchmarks page](https://kilomc.org/benchmarks/).
 
 | What | Result |
 |---|---|
-| From launch to the first answer | about 30 ms (median of 10 starts) |
+| From launch to the first answer | about 18 ms (median of 10 starts) |
 | Memory with nobody connected | 6.3 MiB |
-| Memory under full load | 7.2 MiB at most |
+| Memory under full load | 7.3 MiB at most |
 | CPU with nobody connected | 0% |
-| Server list checks, each on a new connection | about 4,200 per second, using 75% of one core |
-| Size of the program | 3.8 MiB |
+| Server list checks, each on a new connection | about 3,900 per second, using 84% of one core |
+| Size of the program | 5.0 MiB |
 
 The test computer runs Windows 11 with an Intel hybrid CPU, and the server was limited to one fast core. Yours will give different numbers.
 
@@ -23,16 +23,17 @@ Here simulated players join, walk around all the time and write in chat every 10
 
 | Players | CPU, of one core | Memory, at most | Messages sent per second | Chat arrives after |
 |---|---|---|---|---|
-| 50 | 2.5% | 11.9 MiB | 39,000 | 0.8 ms |
-| 100 | 6.0% | 13.4 MiB | 158,000 | 1.3 ms |
-| 200 | 15% | 18.9 MiB | 633,000 | 3.7 ms |
-| 500 | 55% | 36.5 MiB | 3.9 million | 16 ms |
-| 1,000 | 88% | 67.7 MiB | 12.5 million | 87 ms |
+| 50 | 7.9% | 43.9 MiB | 39,000 | 0.7 ms |
+| 100 | 9.1% | 46.6 MiB | 158,000 | 1.5 ms |
+| 200 | 11% | 52.2 MiB | 630,000 | 3.2 ms |
+| 500 | 42% | 70.2 MiB | 3.9 million | 13 ms |
+| 1,000 | 96% | 119 MiB | 15.9 million | 67 ms |
 
-Nobody lost their connection. The chat time is the median, measured on the same computer, so your internet connection comes on top. After everyone left, memory went back to about 9 MiB. A flat world needs 3 to 4 MiB less with up to 200 players.
+Nobody lost their connection. The chat time is the median, measured on the same computer, so your internet connection comes on top. After everyone left, memory went back to 10 to 13 MiB. A flat world needs much less: 16 MiB with 200 players.
 
-- **Twice the crowd is four times the work.** Players spread over the world cost much less than players in one spot. A thousand in one place is over the limit of a single core: they see each other move about 7 times a second instead of 10.
-- **Slow players do not hurt the others.** With 200 players and 20 more who had stopped reading, the server disconnected all 20. Memory peaked at 25 MiB, and chat for the rest was as quick as before.
+- **New land is the largest part.** Since the world is [the same as in Minecraft 26.3](./world#how-close-it-is-to-the-official-game), making a chunk takes more work and remembers more about its neighbors. In version 0.3.0, with simpler land, 50 players needed 11.5 MiB and 1.8% of a core, and joined in 0.3 seconds instead of 2.6.
+- **Twice the crowd is four times the work.** Players spread over the world cost much less than players in one spot. A thousand in one place is about the limit of a single core.
+- **Slow players do not hurt the others.** With 200 players and 20 more who had stopped reading, the server disconnected all 20. Memory peaked at 55 MiB, and chat for the rest was as quick as before.
 - **What this leaves out.** The simulated players use offline mode, without encryption. Real accounts cost extra CPU, because each player's messages are encrypted separately. We have not measured that yet.
 
 ## Try it yourself

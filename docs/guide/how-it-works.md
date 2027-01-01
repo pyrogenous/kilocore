@@ -19,10 +19,22 @@ By default all of this runs on a single thread, using [Tokio](https://tokio.rs/)
 
 A chunk is a 16×16 column of the world. Usually a server keeps every chunk in memory for as long as someone is near. Kilocore keeps as little as it can:
 
-- **Untouched land is not kept.** The same seed always gives the same chunk, so its blocks can be made again in about a millisecond. What stays is the finished, compressed message, up to 16 MiB of them, and every player gets that same data. However many players wait for a chunk, it is made once.
-- **Changed chunks remember what changed.** A chunk is a stack of 24 sections, and only a section where someone built gets its own copy.
+- **Untouched land is not kept for long.** The same seed always gives the same chunk, so it can be made again. Up to 16 MiB of blocks and finished, compressed messages stay in memory, and every player gets that same data. However many players wait for a chunk, it is made once.
+- **Changed chunks remember what changed.** A chunk is a stack of 24 sections, and only a section where someone built gets its own copy. Once it is saved, it can leave the memory too.
 - **Few kinds of blocks, few bits.** A section lists the kinds of blocks in it and stores each block as a short number, often 4 bits. A section of only air or stone stores nothing more than that.
 - **A flat world is one chunk.** It is the same everywhere, so it is compressed once and only the coordinates change.
+
+## The land of a seed
+
+To get the same world as the official game, every calculation has to give the same result, to the last digit.
+
+1. **Shape.** Functions of the place say how solid the ground is. They are worked out every 4 to 8 blocks and filled in between.
+2. **Water, surface and caves.** Underground lakes, then grass, sand or snow by biome, then tunnels and canyons.
+3. **What grows.** Ores, lakes, trees and plants, each at places drawn from the seed. They reach into neighboring chunks, so a chunk is finished when its eight neighbors have grown too.
+
+The numbers that describe all this, such as how common a tree is, come from the official game's data files. They are packed into 79 KiB of the program and unpacked when the first player joins. The code is our own.
+
+A chunk takes about 10 thousandths of a second. It is made on other threads, at most four, and what neighbors need from each other is remembered for some seconds. The game itself never waits for it, and everyone can go on walking, building and chatting meanwhile.
 
 ## The rules of the game
 
@@ -70,7 +82,9 @@ Every Minecraft release moves things around: message numbers, block numbers, sma
 | `src/play.rs` | One player in the world: movement, chunks, chat limits and commands |
 | `src/players.rs` | All players together: who is online, who sees whom, and the queues |
 | `src/mechanics/` | The rules: breaking, placing, health and hunger |
-| `src/world/` | Chunks, light and the terrain generators |
+| `src/world/` | Chunks, light and the flat world |
+| `src/world/generate/vanilla/` | The land of a seed |
+| `src/save/` | Worlds and players on disk |
 | `src/entities/`, `src/inventory.rs` | Items on the ground, and what players carry |
 | `src/data/` | The generated tables of blocks and items |
 | `src/net/` | The protocol: messages, encryption, compression |
