@@ -47,7 +47,7 @@ On GitHub these are marked as pre-releases. They appear in the **Nightly** tab o
 ## What happens then
 
 1. The version number goes up, the tests run, and the result is saved with a tag such as `v0.3.0`.
-2. The server is built for Windows, Linux and macOS, five files in all.
+2. The server is built for Windows and Linux, three files in all.
 3. A release appears on GitHub with those files, their checksums and a list of changes.
 
 Running servers notice a stable release within a day, and the download page shows it by itself.

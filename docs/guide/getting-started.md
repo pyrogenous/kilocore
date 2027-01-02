@@ -4,7 +4,7 @@ description: Download Kilocore, start your first server and join it from Minecra
 
 # Getting started
 
-You need two things: Minecraft: Java Edition **26.1 to 26.3**, and a computer running Windows, Linux or macOS.
+You need two things: Minecraft: Java Edition **26.1 to 26.3**, and a computer running Windows or Linux.
 
 ## 1. Download it
 
@@ -23,25 +23,17 @@ chmod +x kilocore
 ./kilocore
 ```
 
-```sh [macOS]
-curl -fLo kilocore https://github.com/pyrogenous/kilocore/releases/latest/download/kilocore-aarch64-apple-darwin
-chmod +x kilocore
-./kilocore
-```
-
 :::
 
-These commands also start the server. On a Linux ARM machine, such as a Raspberry Pi with a 64-bit system, or on an Intel Mac, use the matching file:
+These commands also start the server. On a Linux ARM machine, such as a Raspberry Pi with a 64-bit system, use the matching file:
 
 | System | File |
 |---|---|
 | Windows, 64-bit | `kilocore-x86_64-pc-windows-msvc.exe` |
 | Linux, Intel or AMD | `kilocore-x86_64-unknown-linux-musl` |
 | Linux, ARM | `kilocore-aarch64-unknown-linux-musl` |
-| Mac with Apple silicon | `kilocore-aarch64-apple-darwin` |
-| Mac with Intel | `kilocore-x86_64-apple-darwin` |
 
-The Linux files run on any distribution.
+The Linux files run on any distribution. There is no file for macOS; there you can [build it from the source code](./contributing#set-up).
 
 ## 2. Start it
 

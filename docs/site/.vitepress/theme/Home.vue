@@ -13,11 +13,6 @@ const steps = {
     'chmod +x kilocore',
     './kilocore',
   ],
-  macOS: [
-    `curl -fLo kilocore ${downloadUrl('aarch64-apple-darwin')}`,
-    'chmod +x kilocore',
-    './kilocore',
-  ],
 }
 type Os = keyof typeof steps
 const names = Object.keys(steps) as Os[]
@@ -27,7 +22,6 @@ const copied = ref(false)
 onMounted(async () => {
   const target = await detectTarget()
   if (target?.includes('windows')) os.value = 'Windows'
-  if (target?.includes('apple')) os.value = 'macOS'
 })
 
 async function copy() {

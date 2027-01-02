@@ -46,8 +46,8 @@ const TICK: Duration = Duration::from_millis(50);
 const TRACK_TICKS: u32 = 2;
 /// How often to look which chunks are in use.
 const KEEP_TICKS: u32 = 10;
-/// How often to forget what the world only needed to make new land (10 s).
-const FORGET_TICKS: u32 = 200;
+/// How often to forget what the world only needed to make new land (30 s).
+const FORGET_TICKS: u32 = 600;
 /// How far from a player blocks are in use: what they can reach, and how far they get
 /// until the next look.
 const REACH: f64 = 12.0;

@@ -31,6 +31,11 @@ use std::time::{Duration, Instant};
 /// join does not grow the buffer to the size of every chunk at once.
 const FLUSH_AT: usize = 8 * 1024;
 
+/// Missing chunks that are made before it is their turn.
+const AHEAD: usize = 64;
+/// How far around someone who arrives chunks are sent before they can do anything.
+const FIRST: i32 = 3;
+
 /// Chunks this much further than the view distance stay with the client, so walking
 /// back and forth does not send them again. The client has room for a ring of 3, and
 /// ignores a request to forget a chunk outside of that: with 2, one that is left behind
@@ -457,11 +462,27 @@ impl Session<'_> {
         // Rings of growing distance: the player's own chunk first.
         let missing = self.missing.make_contiguous();
         missing.sort_by_key(|at| away(center, *at));
-        for &at in &self.missing {
-            if self.world.ready(self.v, at).is_none() {
-                self.maker.request(self.v, at);
-            }
+        for i in 0..AHEAD {
+            self.prepare(i);
         }
+    }
+
+    /// Has the missing chunk with this number made. Not all at once: those made long
+    /// before they are sent would be forgotten again, and made for nothing if the
+    /// player goes elsewhere.
+    fn prepare(&self, i: usize) {
+        if let Some(&at) = self.missing.get(i)
+            && self.world.ready(self.v, at).is_none()
+        {
+            self.maker.request(self.v, at);
+        }
+    }
+
+    /// Takes the next missing chunk from the list, and has one more made.
+    fn take_missing(&mut self) -> Option<ChunkPos> {
+        let at = self.missing.pop_front()?;
+        self.prepare(AHEAD - 1);
+        Some(at)
     }
 
     /// Waits until the next missing chunk can be sent; forever if there is none.
@@ -489,7 +510,7 @@ impl Session<'_> {
             if !self.queue_ready(at) {
                 break;
             }
-            self.missing.pop_front();
+            self.take_missing();
             sent += 1;
             if self.conn.pending() >= FLUSH_AT {
                 // What the others do in the meantime must not pile up. A change to a
@@ -502,13 +523,17 @@ impl Session<'_> {
         self.flush().await
     }
 
-    /// Sends the whole square around `center`, for someone who just got there.
+    /// Sends the chunks next to `center`, for someone who just got there. The others
+    /// come while they already play.
     async fn stream_chunks(&mut self, center: ChunkPos) -> io::Result<()> {
         self.look_at(None, center);
         pkt::chunk_batch_start(&mut self.body, self.v);
         self.conn.queue(self.body.as_bytes());
         let (mut sent, mut batch) = (0, VecDeque::new());
-        while let Some(at) = self.missing.pop_front() {
+        let near = |(x, z): &ChunkPos| (x - center.0).abs().max((z - center.1).abs()) <= FIRST;
+        while self.missing.front().is_some_and(near)
+            && let Some(at) = self.take_missing()
+        {
             self.queue_chunk(at, &mut batch).await?;
             sent += 1;
             if self.conn.pending() >= FLUSH_AT {
@@ -625,11 +650,11 @@ async fn play(
     let mut center = player.chunk();
     ses.stream_chunks(center).await?;
     tracing::info!(
-        "{} joined the world from {peer} ({} / protocol {}, {} chunks in {:?})",
+        "{} joined the world from {peer} ({} / protocol {}, first {} chunks in {:?})",
         profile.name,
         v.data.name,
         v.data.protocol,
-        (2 * s.view_distance + 1).pow(2),
+        (2 * s.view_distance.min(FIRST) + 1).pow(2),
         started.elapsed()
     );
     ses.member =

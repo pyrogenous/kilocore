@@ -24,7 +24,7 @@ export interface Release {
 
 export interface Platform {
   target: string
-  os: 'linux' | 'macos' | 'windows'
+  os: 'linux' | 'windows'
   label: string
   arch: string
 }
@@ -33,8 +33,6 @@ export const PLATFORMS: Platform[] = [
   { target: 'x86_64-pc-windows-msvc', os: 'windows', label: 'Windows', arch: 'x64' },
   { target: 'x86_64-unknown-linux-musl', os: 'linux', label: 'Linux', arch: 'x86_64' },
   { target: 'aarch64-unknown-linux-musl', os: 'linux', label: 'Linux', arch: 'ARM64' },
-  { target: 'aarch64-apple-darwin', os: 'macos', label: 'macOS', arch: 'Apple silicon' },
-  { target: 'x86_64-apple-darwin', os: 'macos', label: 'macOS', arch: 'Intel' },
 ]
 
 const CACHE_KEY = 'kilocore:releases'
@@ -93,8 +91,7 @@ export function downloadUrl(target: string): string {
   return `https://github.com/${REPO}/releases/latest/download/${assetName(target)}`
 }
 
-// Best guess at the visitor's platform. Apple silicon Macs report "Intel" in
-// the user agent, so macOS defaults to aarch64.
+// Best guess at the visitor's platform; null if there is no file for it.
 export async function detectTarget(): Promise<string | null> {
   const nav: any = navigator
   const ua = navigator.userAgent.toLowerCase()
@@ -106,9 +103,6 @@ export async function detectTarget(): Promise<string | null> {
     }
   } catch {}
   if (ua.includes('windows')) return 'x86_64-pc-windows-msvc'
-  if (ua.includes('mac os') || ua.includes('macintosh')) {
-    return arch === 'x86' ? 'x86_64-apple-darwin' : 'aarch64-apple-darwin'
-  }
   if (ua.includes('android') || ua.includes('iphone') || ua.includes('ipad')) return null
   if (ua.includes('linux')) {
     return arch === 'arm' || ua.includes('aarch64') ? 'aarch64-unknown-linux-musl' : 'x86_64-unknown-linux-musl'

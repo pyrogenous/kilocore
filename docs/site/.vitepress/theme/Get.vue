@@ -88,7 +88,7 @@ onMounted(async () => {
 
   <section class="band dirt">
     <h2>First start</h2>
-    <p>On Linux and macOS, make the file executable, then run it:</p>
+    <p>On Linux, make the file executable, then run it:</p>
     <pre tabindex="0"><code>chmod +x kilocore-*
 ./kilocore-*</code></pre>
     <p>On Windows, run the <code>.exe</code> from a terminal to see its messages. Then change what you like in <code>server.toml</code> and restart. <a href="https://docs.kilomc.org/guide/getting-started">Getting started</a> has the details.</p>
@@ -99,8 +99,6 @@ onMounted(async () => {
       <dd><pre tabindex="0"><code>(Get-FileHash .\kilocore-x86_64-pc-windows-msvc.exe).Hash.ToLower()</code></pre></dd>
       <dt>Linux</dt>
       <dd><pre tabindex="0"><code>sha256sum kilocore-*</code></pre></dd>
-      <dt>macOS</dt>
-      <dd><pre tabindex="0"><code>shasum -a 256 kilocore-*</code></pre></dd>
     </dl>
   </section>
 </template>

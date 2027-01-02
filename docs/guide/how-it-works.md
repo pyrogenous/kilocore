@@ -36,7 +36,7 @@ To get the same world as the official game, every calculation has to give the sa
 
 The numbers that describe all this, such as how common a tree is, come from the official game's data files. They are packed into 79 KiB of the program and unpacked when the first player joins. The code is our own.
 
-A chunk takes about 10 thousandths of a second. It is made on other threads, at most four, and what neighbors need from each other is remembered for some seconds. The game itself never waits for it, and everyone can go on walking, building and chatting meanwhile.
+A chunk takes about 10 thousandths of a second. It is made on other threads, at most eight and never more than half of what the computer has, and what neighbors need from each other is remembered for some seconds. The game itself never waits for it, and everyone can go on walking, building and chatting meanwhile.
 
 ## The rules of the game
 

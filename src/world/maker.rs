@@ -9,7 +9,7 @@ use tokio::sync::Semaphore;
 
 /// Threads that work on the queue at the same time, at most. Smaller computers use half
 /// of what they have, so that the game goes on next to it.
-const WORKERS: usize = 4;
+const WORKERS: usize = 8;
 
 /// The version a packet is for, or nothing if only the blocks are needed.
 type Job = (Option<&'static Version>, ChunkPos);

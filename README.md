@@ -35,14 +35,6 @@ chmod +x kilocore
 ./kilocore
 ```
 
-**macOS** (Apple silicon; for Intel use `x86_64-apple-darwin`)
-
-```sh
-curl -fLo kilocore https://github.com/pyrogenous/kilocore/releases/latest/download/kilocore-aarch64-apple-darwin
-chmod +x kilocore
-./kilocore
-```
-
 **Windows** (PowerShell)
 
 ```powershell
@@ -52,7 +44,7 @@ Invoke-WebRequest -OutFile kilocore.exe https://github.com/pyrogenous/kilocore/r
 
 Every binary has a `.sha256` file next to it in the release. Linux builds are static (musl) and run on any distribution.
 
-**From source** (Rust 1.88 or newer)
+**From source** (Rust 1.88 or newer; the only way on macOS)
 
 ```sh
 git clone https://github.com/pyrogenous/kilocore
@@ -255,7 +247,7 @@ gh workflow run release.yml -f bump=minor -f channel=beta   # pre-release 0.4.0-
 The workflow:
 
 1. bumps the version, runs the tests, commits `Release vX.Y.Z` and pushes the `vX.Y.Z` tag;
-2. builds Windows x64, Linux x64 and arm64 (static, musl) and macOS arm64 and x64;
+2. builds Windows x64 and Linux x64 and arm64 (static, musl);
 3. publishes a GitHub release with the binaries, their `.sha256` files and generated notes.
 
 Releases are built from the default branch on GitHub, so push first. If a build fails after the tag is pushed, re-run the failed jobs of that workflow run.

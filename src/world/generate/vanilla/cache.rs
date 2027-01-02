@@ -69,6 +69,11 @@ impl<T> Cache<T> {
         value.get_or_init(|| Arc::new(make())).clone()
     }
 
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.lock().entries.len()
+    }
+
     /// Forgets what was not used since the last time.
     pub fn forget_old(&self) {
         let mut inner = self.lock();

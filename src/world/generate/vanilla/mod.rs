@@ -72,12 +72,18 @@ struct Vanilla {
     tops: Cache<[i32; 16]>,
 }
 
+/// How often the ground of a chunk was made.
+#[cfg(test)]
+static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The step of the game's generation in which structures are built.
 const STRUCTURES: usize = 4;
 
-/// How many chunks are remembered as the neighbours of others. Enough for the edge of
-/// the area that a player with a view distance of 10 is in.
-const REMEMBERED: usize = 400;
+/// How many chunks are remembered as the neighbours of others, at most. Land is made in
+/// rings around a player, and about five of them are needed at once: 1,400 chunks at a
+/// view distance of 32. With too few, most land is made again and again. Chunks leave
+/// when all their neighbours are done, so a smaller view never comes near this.
+const REMEMBERED: usize = 4096;
 const REMEMBERED_TOPS: usize = 4096;
 
 /// The blocks of a chunk while it is being made, column after column.
@@ -499,7 +505,11 @@ impl Vanilla {
     }
 
     fn ground(&self, at: ChunkPos) -> Arc<Ground> {
-        self.grounds.get(at, || self.make(at.0, at.1, |_| ()))
+        self.grounds.get(at, || {
+            #[cfg(test)]
+            MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.make(at.0, at.1, |_| ())
+        })
     }
 
     fn growth(&self, at: ChunkPos) -> Arc<Growth> {
@@ -959,6 +969,56 @@ mod tests {
             ground / 64,
             chunk / 64
         );
+    }
+
+    /// How long the view of a player who arrives takes, nearest chunks first as the
+    /// server makes them, and how often land is made for it. `KILOCORE_VIEW` is the
+    /// distance, `KILOCORE_THREADS` how many work at once.
+    #[test]
+    #[ignore = "a measurement"]
+    fn speed_of_a_view() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let number = |name: &str, or: i32| {
+            let v = std::env::var(name).ok().and_then(|v| v.parse().ok());
+            v.unwrap_or(or)
+        };
+        let (view, threads) = (number("KILOCORE_VIEW", 10), number("KILOCORE_THREADS", 4));
+        let mut all: Vec<ChunkPos> = (-view..=view)
+            .flat_map(|x| (-view..=view).map(move |z| (x, z)))
+            .collect();
+        all.sort_by_key(|(x, z)| x.abs().max(z.abs()));
+        for structures in [
+            None,
+            crate::world::generate::pack::tests::local().map(Arc::new),
+        ] {
+            let with = structures.is_some();
+            let parts = Parts {
+                structures,
+                ..Parts::default()
+            };
+            let g = Vanilla::of_parts(1234, parts);
+            MADE.store(0, Ordering::Relaxed);
+            let started = std::time::Instant::now();
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| {
+                        while let Some((x, z)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            drop(g.generate(*x, *z));
+                        }
+                    });
+                }
+            });
+            println!(
+                "view {view}, {threads} threads, structures {with}: {:?} for {} chunks, \
+                 ground made {} times instead of {}, {:?} remembered",
+                started.elapsed(),
+                all.len(),
+                MADE.load(Ordering::Relaxed),
+                (2 * view + 5).pow(2),
+                (g.grounds.len(), g.growths.len()),
+            );
+        }
     }
 
     /// Compares what grows from a chunk alone with what the game made.
