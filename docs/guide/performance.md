@@ -8,11 +8,11 @@ Being light is the point of Kilocore, so we measure it. These numbers come from 
 
 | What | Result |
 |---|---|
-| From launch to the first answer | about 18 ms (median of 10 starts) |
-| Memory with nobody connected | 6.3 MiB |
-| Memory under full load | 7.3 MiB at most |
+| From launch to the first answer | about 15 ms (median of 10 starts) |
+| Memory with nobody connected | 6.2 MiB |
+| Memory under full load | 7.2 MiB at most |
 | CPU with nobody connected | 0% |
-| Server list checks, each on a new connection | about 3,900 per second, using 84% of one core |
+| Server list checks, each on a new connection | about 3,800 per second, using 84% of one core |
 | Size of the program | 5.0 MiB |
 
 The test computer runs Windows 11 with an Intel hybrid CPU, and the server was limited to one fast core. Yours will give different numbers.
@@ -23,9 +23,9 @@ Here simulated players join, walk around all the time and write in chat every 10
 
 | Players | CPU, of one core | Memory, at most | Messages sent per second | Chat arrives after |
 |---|---|---|---|---|
-| 50 | 7.9% | 43.9 MiB | 39,000 | 0.7 ms |
-| 100 | 9.1% | 46.6 MiB | 158,000 | 1.5 ms |
-| 200 | 11% | 52.2 MiB | 630,000 | 3.2 ms |
+| 50 | 8.4% | 45.6 MiB | 39,000 | 0.7 ms |
+| 100 | 10% | 47.7 MiB | 158,000 | 1.7 ms |
+| 200 | 13% | 55.2 MiB | 633,000 | 3.8 ms |
 | 500 | 42% | 70.2 MiB | 3.9 million | 13 ms |
 | 1,000 | 96% | 119 MiB | 15.9 million | 67 ms |
 

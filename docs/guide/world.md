@@ -100,4 +100,6 @@ view_distance = 6
 
 This is how many chunks (areas of 16×16 blocks) the server sends in each direction, from 2 to 32. At 6, a player gets 13×13 = 169 chunks on joining. At 12 it is 625.
 
+Chunks up to 2 further away stay with the player after they walk on, so going back and forth does not send them again.
+
 A larger distance costs little memory: the server remembers up to 16 MiB of land that nobody changed, and makes the rest again when it is needed. But new land takes work, about 10 thousandths of a second for each chunk, and sending it takes upload, so go easy on it if your computer or connection is slow.

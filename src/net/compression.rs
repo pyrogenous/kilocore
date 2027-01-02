@@ -2,8 +2,9 @@
 
 use miniz_oxide::inflate::{TINFLStatus, decompress_slice_iter_to_slice};
 
-/// zlib level for outgoing packets: cheap on CPU, still most of the size win.
-const LEVEL: u8 = 4;
+/// zlib level for outgoing packets. Nearly all of them are chunks, which are compressed
+/// once for everyone; higher levels take much longer and save less than 1%.
+const LEVEL: u8 = 6;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CompressionError {

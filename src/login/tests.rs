@@ -375,43 +375,64 @@ async fn expect_play_disconnect(c: &mut Conn, w: &InWorld, text_part: &str) {
     assert!(c.read_packet().await.unwrap().is_none());
 }
 
-/// Configuration, Finish Configuration, Join Game, chunks, then movement across a
-/// chunk border (new chunks streamed, old ones forgotten) and Keep-Alive.
+/// What follows a step over a chunk border: the chunks that are forgotten and, if
+/// some are expected, the new ones; both sorted.
+async fn view_change(
+    c: &mut Conn,
+    w: &InWorld,
+    expect_new: bool,
+) -> (Vec<(i32, i32)>, Vec<(i32, i32)>) {
+    let ids = w.v.data.ids;
+    assert_eq!(recv(c).await.0, ids.chunk_center);
+    let (mut forgotten, mut new) = (Vec::new(), Vec::new());
+    if !expect_new {
+        return (forgotten, new);
+    }
+    loop {
+        let (id, data) = recv(c).await;
+        let mut r = Reader::new(&data);
+        if id == ids.chunk_batch_finished {
+            break;
+        } else if id == ids.forget_chunk {
+            let pos = r.i64().unwrap() as u64;
+            forgotten.push((pos as u32 as i32, (pos >> 32) as u32 as i32));
+        } else if id == ids.chunk {
+            new.push((r.i32().unwrap(), r.i32().unwrap()));
+        } else {
+            assert_eq!(id, ids.chunk_batch_start);
+        }
+    }
+    forgotten.sort();
+    new.sort();
+    (forgotten, new)
+}
+
+/// Configuration, Finish Configuration, Join Game, chunks, then movement across chunk
+/// borders (new chunks streamed, old ones kept for a while) and Keep-Alive.
 #[tokio::test]
 async fn play_streams_chunks_and_keeps_alive() {
-    let (mut c, w, server) = joined(play_settings(150)).await;
+    let (mut c, w, server) = joined(play_settings(500)).await;
     let ids = w.v.data.ids;
 
     // Movement before the teleport is confirmed is ignored: no chunks follow.
     send_move(&mut c, &w, 40.0, -60.0, 0.5).await;
     accept_teleport(&mut c, &w).await;
 
-    // Into chunk (1, 0): one new column at x = 3, the column at x = -2 forgotten.
-    send_move(&mut c, &w, 17.0, -60.0, 0.5).await;
-    let (id, _) = recv(&mut c).await;
-    assert_eq!(id, ids.chunk_center);
-    let mut forgotten = Vec::new();
-    let (mut id, mut data) = recv(&mut c).await;
-    while id == ids.forget_chunk {
-        let pos = Reader::new(&data).i64().unwrap() as u64;
-        forgotten.push((pos as u32 as i32, (pos >> 32) as u32 as i32));
-        (id, data) = recv(&mut c).await;
+    let column = |x: i32| (-2..=2).map(|z| (x, z)).collect::<Vec<_>>();
+    // Each step east brings one new column. The client keeps two behind the view.
+    for (x, forgotten) in [(1, None), (2, None), (3, Some(-2)), (4, Some(-1))] {
+        send_move(&mut c, &w, x as f64 * 16.0 + 1.0, -60.0, 0.5).await;
+        let (gone, new) = view_change(&mut c, &w, true).await;
+        assert_eq!(gone, forgotten.map_or(Vec::new(), column), "at {x}");
+        assert_eq!(new, column(x + 2));
     }
-    forgotten.sort();
-    assert_eq!(forgotten, (-2..=2).map(|z| (-2, z)).collect::<Vec<_>>());
-    assert_eq!(id, ids.chunk_batch_start);
-    let mut new = Vec::new();
-    loop {
-        let (id, data) = recv(&mut c).await;
-        if id == ids.chunk_batch_finished {
-            break;
-        }
-        assert_eq!(id, ids.chunk);
-        let mut r = Reader::new(&data);
-        new.push((r.i32().unwrap(), r.i32().unwrap()));
+    // Back over the ones it kept: nothing is sent until the first that is gone.
+    for (x, new) in [(3, None), (2, None), (1, Some(-1))] {
+        send_move(&mut c, &w, x as f64 * 16.0 + 1.0, -60.0, 0.5).await;
+        let (gone, got) = view_change(&mut c, &w, new.is_some()).await;
+        assert_eq!(got, new.map_or(Vec::new(), column), "back at {x}");
+        assert_eq!(gone, if x == 1 { column(6) } else { Vec::new() });
     }
-    new.sort();
-    assert_eq!(new, (-2..=2).map(|z| (3, z)).collect::<Vec<_>>());
 
     // Keep-Alive: answer two in a row.
     for _ in 0..2 {

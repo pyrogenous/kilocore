@@ -186,17 +186,17 @@ Measured with the included benchmark suite on Windows 11 (Intel hybrid CPU, serv
 
 | Metric | Result |
 |---|---|
-| Startup to first status response | ~18 ms (median) |
-| Memory (RSS) when idle | ~6.3 MiB |
-| New connections, handshake + status + ping | ~3,900/s at 84% of one core |
+| Startup to first status response | ~15 ms (median) |
+| Memory (RSS) when idle | ~6.2 MiB |
+| New connections, handshake + status + ping | ~3,800/s at 84% of one core |
 
 With simulated players who all stand within sight of each other, move all the time and chat every 10 seconds (generated world, offline mode, no encryption):
 
 | Players | CPU, one core | Peak memory (RSS) | Sent to players | Chat delay, median / p99 |
 |---|---|---|---|---|
-| 50 | 7.9% | 43.9 MiB | 39,000 packets/s | 0.7 / 4.9 ms |
-| 100 | 9.1% | 46.6 MiB | 158,000 packets/s | 1.5 / 22 ms |
-| 200 | 11% | 52.2 MiB | 630,000 packets/s | 3.2 / 8.1 ms |
+| 50 | 8.4% | 45.6 MiB | 39,000 packets/s | 0.7 / 17 ms |
+| 100 | 10% | 47.7 MiB | 158,000 packets/s | 1.7 / 15 ms |
+| 200 | 13% | 55.2 MiB | 633,000 packets/s | 3.8 / 25 ms |
 | 500 | 42% | 70.2 MiB | 3.9 million packets/s | 13 / 29 ms |
 | 1,000 | 96% | 119 MiB | 15.9 million packets/s | 67 / 132 ms |
 

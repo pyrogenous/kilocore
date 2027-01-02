@@ -31,6 +31,12 @@ use std::time::{Duration, Instant};
 /// join does not grow the buffer to the size of every chunk at once.
 const FLUSH_AT: usize = 8 * 1024;
 
+/// Chunks this much further than the view distance stay with the client, so walking
+/// back and forth does not send them again. The client has room for a ring of 3, and
+/// ignores a request to forget a chunk outside of that: with 2, one that is left behind
+/// by a step is still inside.
+pub const KEPT_RING: i32 = 2;
+
 /// How long a kicked client gets to receive the reason.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -265,6 +271,8 @@ struct Session<'a> {
     teleport: Option<i32>,
     /// Chunks in view that the client does not have yet, nearest first.
     missing: VecDeque<ChunkPos>,
+    /// Chunks the client still has outside of the view: see [`KEPT_RING`].
+    kept: Vec<ChunkPos>,
 }
 
 impl Session<'_> {
@@ -410,7 +418,8 @@ impl Session<'_> {
     }
 
     /// Moves the view to the square around `center` from the one around `old`, if there
-    /// was one: forgets the chunks that left it and puts the new ones on the list.
+    /// was one: forgets the chunks that are too far away now and puts the ones the client
+    /// does not have on the list.
     fn look_at(&mut self, old: Option<ChunkPos>, center: ChunkPos) {
         let r = self.s.view_distance;
         let away = |c: ChunkPos, (x, z): ChunkPos| (x - c.0).abs().max((z - c.1).abs());
@@ -418,24 +427,33 @@ impl Session<'_> {
 
         pkt::chunk_center(&mut self.body, self.v, center.0, center.1);
         self.conn.queue(self.body.as_bytes());
+        let square = |c: ChunkPos| {
+            (c.0 - r..=c.0 + r).flat_map(move |x| (c.1 - r..=c.1 + r).map(move |z| (x, z)))
+        };
+        let mut kept = std::mem::take(&mut self.kept);
         if let Some(old) = old {
-            for x in old.0 - r..=old.0 + r {
-                for z in old.1 - r..=old.1 + r {
-                    if !inside(center, (x, z)) {
-                        pkt::forget_chunk(&mut self.body, self.v, x, z);
-                        self.conn.queue(self.body.as_bytes());
-                    }
+            let left = square(old).filter(|at| !inside(center, *at));
+            // The client never got the ones that are still missing.
+            kept.extend(left.filter(|at| !self.missing.contains(at)));
+            kept.retain(|&(x, z)| {
+                let near = away(center, (x, z)) <= r + KEPT_RING;
+                if !near {
+                    pkt::forget_chunk(&mut self.body, self.v, x, z);
+                    self.conn.queue(self.body.as_bytes());
                 }
-            }
+                near
+            });
         } else {
             self.missing.clear();
+            kept.clear();
         }
 
         self.missing.retain(|at| inside(center, *at));
-        let all = (center.0 - r..=center.0 + r)
-            .flat_map(|x| (center.1 - r..=center.1 + r).map(move |z| (x, z)));
-        let new = all.filter(|at| !old.is_some_and(|o| inside(o, *at)));
+        let new =
+            square(center).filter(|at| !old.is_some_and(|o| inside(o, *at)) && !kept.contains(at));
         self.missing.extend(new);
+        kept.retain(|at| !inside(center, *at));
+        self.kept = kept;
         // Rings of growing distance: the player's own chunk first.
         let missing = self.missing.make_contiguous();
         missing.sort_by_key(|at| away(center, *at));
@@ -535,6 +553,7 @@ pub async fn run(
         teleports: 0,
         teleport: None,
         missing: VecDeque::new(),
+        kept: Vec::new(),
     };
     let result = play(&mut ses, peer, profile, settings).await;
     // Off the player list at once, not after waiting for the client to hang up.

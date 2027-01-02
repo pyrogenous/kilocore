@@ -19,7 +19,7 @@ pub use biome::{Biome, Biomes};
 pub use chunk::Chunk;
 pub use light::Light;
 pub use maker::Maker;
-pub use section::{Section, longs, pack_longs};
+pub use section::{Section, VOLUME, longs, pack_longs};
 
 use crate::config;
 use crate::data::BlockState;

@@ -3,6 +3,8 @@
 [workspace]
 resolver = "3"
 members = ["kilotools", "bump"]
+# What `cargo run` starts.
+default-members = ["kilotools"]
 # The release tool is local-only and not committed (see /.gitignore).
 exclude = ["release"]
 

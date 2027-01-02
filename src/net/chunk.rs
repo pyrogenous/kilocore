@@ -18,14 +18,14 @@
 //! ```
 //!
 //! Sections are stored in memory with the bit layout the protocol uses, so encoding
-//! one is a copy of its longs and a translation of its palette.
+//! most of them is a copy of the longs and a translation of the palette.
 
 use super::compression::Prebuilt;
 use super::conn;
 use super::varint;
 use super::versions::Version;
 use crate::world::{
-    Biome, Biomes, Chunk, ChunkPos, HEIGHT, Light, SECTIONS, Section, longs, pack_longs,
+    Biome, Biomes, Chunk, ChunkPos, HEIGHT, Light, SECTIONS, Section, VOLUME, longs, pack_longs,
 };
 use bytes::Bytes;
 
@@ -188,12 +188,22 @@ fn write_section(s: &Section, v: &Version, out: &mut Vec<u8>) {
         pack_into(states.into_iter(), bits, out);
         return;
     }
-    out.push(view.bits);
+    // Indices of 5 to 7 bits are sent as whole bytes, which the client accepts for a
+    // palette of any size: zlib finds repeated blocks only where bytes repeat, and the
+    // packet gets about 5% smaller.
+    let wide = view.bits > 4;
+    out.push(if wide { 8 } else { view.bits });
     varint_into(view.palette.len() as i32, out);
     for state in view.palette {
         varint_into(v.data.state(state.0), out);
     }
     debug_assert_eq!(view.data.len(), longs(view.bits as usize));
+    if wide && view.bits != 8 {
+        let (bits, per_long) = (view.bits as usize, 64 / view.bits as usize);
+        let index = |i: usize| view.data[i / per_long] >> (i % per_long * bits) & ((1 << bits) - 1);
+        pack_into((0..VOLUME).map(index), 8, out);
+        return;
+    }
     for long in view.data {
         out.extend_from_slice(&long.to_be_bytes());
     }
@@ -413,6 +423,21 @@ pub mod tests {
                     assert!(c.heights[0][i] >= *h);
                 }
                 assert!(c.sky[20].is_some(), "sky above y = {SEA_LEVEL}");
+            }
+        }
+    }
+
+    #[test]
+    fn palettes_of_every_size() {
+        for kinds in [2, 16, 17, 40, 100, 200, 256] {
+            let states: Vec<_> = (0..4096u16).map(|i| BlockState(i * 7 % kinds)).collect();
+            let plains: [Biome; 64] = [Biome(0); 64];
+            let chunk = Chunk::from_states(&states, std::array::from_fn(|_| Biomes::from(plains)));
+            let mut tail = Vec::new();
+            write_tail(&chunk, v(777), &mut tail);
+            let c = decode_tail(&tail, v(777));
+            for (i, s) in states.iter().enumerate() {
+                assert_eq!(c.sections[0].2[i], v(777).data.state(s.0), "{kinds} kinds");
             }
         }
     }

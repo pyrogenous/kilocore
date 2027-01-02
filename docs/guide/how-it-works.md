@@ -22,6 +22,7 @@ A chunk is a 16×16 column of the world. Usually a server keeps every chunk in m
 - **Untouched land is not kept for long.** The same seed always gives the same chunk, so it can be made again. Up to 16 MiB of blocks and finished, compressed messages stay in memory, and every player gets that same data. However many players wait for a chunk, it is made once.
 - **Changed chunks remember what changed.** A chunk is a stack of 24 sections, and only a section where someone built gets its own copy. Once it is saved, it can leave the memory too.
 - **Few kinds of blocks, few bits.** A section lists the kinds of blocks in it and stores each block as a short number, often 4 bits. A section of only air or stone stores nothing more than that.
+- **Sent once while you stay near.** A player keeps the chunks up to 2 outside of their view, and still hears about changes there. Someone who walks around their house gets no chunk twice.
 - **A flat world is one chunk.** It is the same everywhere, so it is compressed once and only the coordinates change.
 
 ## The land of a seed

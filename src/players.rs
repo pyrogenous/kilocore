@@ -19,7 +19,7 @@ use crate::net::login::Profile;
 use crate::net::nbt;
 use crate::net::play::{self as pkt, GameMode, Pose};
 use crate::net::versions::{self, Version};
-use crate::play::commands;
+use crate::play::{KEPT_RING, commands};
 use crate::save::PlayerData;
 use crate::text;
 use crate::world::{BlockPos, ChunkPos, Maker, World};
@@ -889,15 +889,15 @@ impl Hub {
     /// To everyone whose client may have the chunk of a block, except one entity.
     ///
     /// A player's task sends chunks on its own as they move, so this goes by where they
-    /// are right now and one chunk further: a client ignores blocks it has no chunk
-    /// for, but must not miss one.
+    /// are right now, with the chunks their client keeps, and one chunk further: a client
+    /// ignores blocks it has no chunk for, but must not miss one.
     pub fn show_block(
         &mut self,
         pos: BlockPos,
         except: Option<i32>,
         encode: impl Fn(&mut Encoder, &Version) -> Bytes,
     ) {
-        let (at, range) = (pos.chunk(), self.range + 1);
+        let (at, range) = (pos.chunk(), self.range + KEPT_RING + 1);
         self.send_if(
             |_, e| Some(e.handle.entity_id) != except && near(at, chunk(&e.handle.pose()), range),
             encode,
