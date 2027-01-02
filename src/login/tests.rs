@@ -27,6 +27,7 @@ fn flat_world() -> config::World {
         generator: config::Generator::Flat,
         folder: new_folder(),
         operators: vec!["Admin".into()],
+        features: config::Features::QUIET,
         ..Default::default()
     }
 }

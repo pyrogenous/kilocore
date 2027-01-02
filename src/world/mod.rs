@@ -10,6 +10,7 @@
 
 mod biome;
 mod chunk;
+mod contents;
 pub mod generate;
 mod light;
 mod maker;
@@ -17,6 +18,7 @@ mod section;
 
 pub use biome::{Biome, Biomes};
 pub use chunk::Chunk;
+pub use contents::{Contents, Fire, menu_of, works};
 pub use light::Light;
 pub use maker::Maker;
 pub use section::{Section, VOLUME, longs, pack_longs};
@@ -25,7 +27,8 @@ use crate::config;
 use crate::data::BlockState;
 use crate::net::chunk::{self as wire, SharedChunk};
 use crate::net::versions::{self, Version};
-use crate::save::{Save, Terrain};
+use crate::save::nbt::Compound;
+use crate::save::{Land, Save, Terrain};
 use bytes::Bytes;
 use generate::WorldGenerator;
 use std::collections::HashMap;
@@ -173,6 +176,8 @@ struct Store {
     forgotten: u64,
     /// Chunks whose blocks are in use, in order: see [`World::keep`].
     kept: Vec<ChunkPos>,
+    /// Blocks that work by themselves in chunks that came into memory.
+    working: Vec<BlockPos>,
 }
 
 impl Store {
@@ -182,6 +187,15 @@ impl Store {
         let slot = self.slots.get_mut(&at)?;
         slot.used = self.clock;
         Some(slot)
+    }
+
+    fn find_working(&mut self, chunk: &Chunk) {
+        for (p, c) in &chunk.contents {
+            let block = chunk.get((p.x & 15) as usize, p.y, (p.z & 15) as usize);
+            if works(block.block(), Some(c)) {
+                self.working.push(*p);
+            }
+        }
     }
 
     /// Changes a slot and makes room if the cache got too large.
@@ -224,6 +238,18 @@ impl Store {
     }
 }
 
+/// The game's structures. Without them, the land is as it would be with them switched
+/// off.
+fn structures() -> Option<Arc<generate::pack::Pack>> {
+    match generate::pack::Pack::find(std::path::Path::new("cache")) {
+        Ok(pack) => Some(Arc::new(pack)),
+        Err(e) => {
+            tracing::warn!("there will be no structures: {e}; see docs/guide/structures.md");
+            None
+        }
+    }
+}
+
 /// How a chunk gets to a client.
 pub enum Encoded<'a> {
     /// One packet for every position: see [`SharedChunk`].
@@ -241,6 +267,7 @@ pub struct World {
     spawn: OnceLock<[f64; 3]>,
     cache_limit: usize,
     save: Save,
+    seed: i64,
 }
 
 impl World {
@@ -266,6 +293,7 @@ impl World {
             spawn: OnceLock::new(),
             cache_limit: CACHE_LIMIT,
             save,
+            seed: 0,
         }
     }
 
@@ -273,26 +301,48 @@ impl World {
     pub fn from_config(cfg: &config::World, compression: Option<usize>) -> io::Result<Self> {
         let wanted = Terrain {
             seed: cfg.seed.0,
-            flat: cfg.generator == config::Generator::Flat,
-            structures: true,
+            land: match cfg.generator {
+                config::Generator::Flat => Land::Flat,
+                config::Generator::Noise => Land::Natural,
+            },
+            structures: cfg.features.structures,
         };
         let (save, terrain) = Save::open(&cfg.folder, wanted).map_err(|e| {
             io::Error::new(e.kind(), format!("world {}: {e}", cfg.folder.display()))
         })?;
-        if terrain != wanted {
+        if (terrain.seed, terrain.land) != (wanted.seed, wanted.land) {
             tracing::info!(
                 "the world in {} goes on with its own seed {} and {} terrain",
                 cfg.folder.display(),
                 terrain.seed,
-                if terrain.flat { "flat" } else { "natural" }
+                match terrain.land {
+                    Land::Natural => "natural",
+                    Land::Flat => "flat",
+                    Land::Void => "no",
+                }
             );
         }
-        let generator: Box<dyn WorldGenerator> = if terrain.flat {
+        let generator: Box<dyn WorldGenerator> = if terrain.land == Land::Flat {
             Box::new(generate::Flat)
+        } else if terrain.land == Land::Void {
+            Box::new(generate::Void)
         } else {
-            Box::new(generate::Natural::new(terrain.seed))
+            let parts = generate::Parts {
+                no_caves: !cfg.features.caves,
+                no_ores: !cfg.features.ores,
+                no_plants: !cfg.features.plants,
+                structures: cfg.features.structures.then(structures).flatten(),
+            };
+            Box::new(generate::Natural::new(terrain.seed, parts))
         };
-        Ok(Self::with_save(generator, compression, save))
+        Ok(Self {
+            seed: terrain.seed,
+            ..Self::with_save(generator, compression, save)
+        })
+    }
+
+    pub fn seed(&self) -> i64 {
+        self.seed
     }
 
     pub fn save(&self) -> &Save {
@@ -359,6 +409,7 @@ impl World {
                 // Someone else may have made and even changed it meanwhile.
                 out = slot.blocks.get_or_insert(made).clone();
             });
+            store.find_working(&out);
             return out;
         }
     }
@@ -409,12 +460,63 @@ impl World {
             let chunk = slot.blocks.get_or_insert(made);
             // The chunk's own list of sections is copied if someone is reading it;
             // of the blocks, only the section that changes.
-            old = Arc::make_mut(chunk).set(x, p.y, z, state);
+            let chunk = Arc::make_mut(chunk);
+            old = chunk.set(x, p.y, z, state);
+            if old.is_some_and(|old| old.block() != state.block()) {
+                chunk.set_contents(p, None);
+            }
             slot.changed = revision;
             slot.frames = Default::default();
         });
         store.revision = revision;
         old
+    }
+
+    /// What a block holds.
+    pub fn contents(&self, p: BlockPos) -> Option<Arc<Contents>> {
+        self.chunk(p.chunk()).contents(p).cloned()
+    }
+
+    /// Changes what a block holds. Clients do not see it in the chunk.
+    pub fn set_contents(&self, p: BlockPos, new: Contents) {
+        let made = self.chunk(p.chunk());
+        let mut store = self.lock();
+        let revision = store.revision + 1;
+        store.update(p.chunk(), usize::MAX, |slot| {
+            let chunk = slot.blocks.get_or_insert(made);
+            let new = (!new.is_empty()).then_some(new);
+            Arc::make_mut(chunk).set_contents(p, new);
+            slot.changed = revision;
+        });
+        store.revision = revision;
+    }
+
+    /// Blocks that work by themselves and came into memory since the last call. Some may
+    /// be listed more than once.
+    pub fn take_working(&self) -> Vec<BlockPos> {
+        std::mem::take(&mut self.lock().working)
+    }
+
+    /// Lets out the mobs that structures in these chunks came with, as far as the chunks
+    /// are in memory. The chunks count as changed: what is made again has no mobs.
+    pub fn take_settlers(&self, chunks: &[ChunkPos]) -> Vec<Compound> {
+        let mut store = self.lock();
+        let mut out = Vec::new();
+        for at in chunks {
+            let full = |s: &Slot| s.blocks.as_ref().is_some_and(|c| !c.settlers.is_empty());
+            if !store.slots.get(at).is_some_and(full) {
+                continue;
+            }
+            let revision = store.revision + 1;
+            store.update(*at, usize::MAX, |slot| {
+                if let Some(chunk) = &mut slot.blocks {
+                    out.append(&mut Arc::make_mut(chunk).settlers);
+                }
+                slot.changed = revision;
+            });
+            store.revision = revision;
+        }
+        out
     }
 
     /// Goes up with every change.
@@ -479,10 +581,11 @@ impl World {
                     slot.frames[v.index()] = Some(frame.clone());
                     // Making them again would take longer than they are large.
                     if self.same.is_none() && slot.blocks.is_none() {
-                        slot.blocks = Some(blocks);
+                        slot.blocks = Some(blocks.clone());
                     }
                 }
             });
+            store.find_working(&blocks);
             return frame;
         }
     }
@@ -570,6 +673,32 @@ mod tests {
     }
 
     #[test]
+    fn who_lives_in_new_land_comes_out_once() {
+        struct Town;
+        impl WorldGenerator for Town {
+            fn generate(&self, x: i32, z: i32) -> Chunk {
+                let mut chunk = generate::Flat.generate(x, z);
+                if x == 0 {
+                    let someone = Compound::default().with("id", "minecraft:villager");
+                    chunk.settlers.push(someone);
+                }
+                chunk
+            }
+        }
+        let w = World::new(Box::new(Town), None);
+        let around = [(0, 0), (1, 0), (0, 5)];
+        assert!(w.take_settlers(&around).is_empty(), "not made yet");
+        for at in around {
+            w.chunk(at);
+        }
+        let before = w.revision();
+        assert_eq!(w.take_settlers(&around).len(), 2);
+        assert!(w.take_settlers(&around).is_empty());
+        // Saved, so that making the land again does not bring them back.
+        assert!(w.changed_since((0, 0), before) && !w.changed_since((1, 0), before));
+    }
+
+    #[test]
     fn a_flat_world_costs_nothing_until_it_changes() {
         let w = World::flat();
         assert_eq!(w.spawn(), [0.5, -60.0, 0.5]);
@@ -640,7 +769,7 @@ mod tests {
         let dir = crate::save::tests::Folder::new("world");
         let terrain = Terrain {
             seed: 1,
-            flat: true,
+            land: Land::Flat,
             structures: false,
         };
         let open = || {

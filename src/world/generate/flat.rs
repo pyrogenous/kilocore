@@ -23,3 +23,17 @@ impl WorldGenerator for Flat {
         true
     }
 }
+
+/// Nothing, everywhere. Who appears there needs something to stand on, which worlds of
+/// this kind bring with them.
+pub struct Void;
+
+impl WorldGenerator for Void {
+    fn generate(&self, _: i32, _: i32) -> Chunk {
+        Chunk::from_states(&[], [const { Biomes::Uniform(Biome::PLAINS) }; SECTIONS])
+    }
+
+    fn same_everywhere(&self) -> bool {
+        true
+    }
+}

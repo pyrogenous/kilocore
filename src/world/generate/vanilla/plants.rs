@@ -63,6 +63,39 @@ fn carpet(w: &mut Region, p: Pos) {
     }
 }
 
+/// A heap of hay or snow.
+pub fn pile(w: &mut Region, r: &mut Dice, p: Pos, of: &Source) -> bool {
+    if p[1] < MIN_Y + 5 {
+        return false;
+    }
+    let wide = [r.below(2) + 2, r.below(2) + 2];
+    for dz in -wide[1]..=wide[1] {
+        for dy in 0..=1 {
+            for dx in -wide[0]..=wide[0] {
+                let far = (dx * dx + dz * dz) as f32;
+                let near = far <= r.float() * 10.0 - r.float() * 6.0;
+                if !near && r.float() >= 0.031 {
+                    continue;
+                }
+                let p = add(p, [dx, dy, dz]);
+                let below = w.get(up(p, -1));
+                let stands = if below.block() == block::DIRT_PATH {
+                    r.boolean()
+                } else {
+                    w.facts.sturdy(below, Side::Up)
+                };
+                if w.is_air(p)
+                    && stands
+                    && let Some(s) = of.get(w, r, p)
+                {
+                    w.set(p, s);
+                }
+            }
+        }
+    }
+    true
+}
+
 pub fn column(
     layers: &[(Int, Source)],
     side: Side,

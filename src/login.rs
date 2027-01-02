@@ -64,13 +64,16 @@ impl LoginSettings {
             final_reason,
             key: OnceCell::new(),
             http: OnceLock::new(),
-            players: Arc::new(Players::new(
-                play.max_players,
-                compression,
-                play.view_distance,
-                Arc::new(World::from_config(world, compression)?),
-                &world.operators,
-            )),
+            players: Arc::new(
+                Players::new(
+                    play.max_players,
+                    compression,
+                    play.view_distance,
+                    Arc::new(World::from_config(world, compression)?),
+                    &world.operators,
+                )
+                .with_features(world.features),
+            ),
             play,
         })
     }

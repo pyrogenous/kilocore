@@ -32,6 +32,7 @@ To get the same world as the official game, every calculation has to give the sa
 1. **Shape.** Functions of the place say how solid the ground is. They are worked out every 4 to 8 blocks and filled in between.
 2. **Water, surface and caves.** Underground lakes, then grass, sand or snow by biome, then tunnels and canyons.
 3. **What grows.** Ores, lakes, trees and plants, each at places drawn from the seed. They reach into neighboring chunks, so a chunk is finished when its eight neighbors have grown too.
+4. **Structures.** Where a village or a ship stands follows from the seed alone. A village is put together piece by piece, like a puzzle, and each chunk builds only the part that is in it. The buildings are read from [the game's own file](./structures#where-they-come-from) and forgotten again when nobody is near.
 
 The numbers that describe all this, such as how common a tree is, come from the official game's data files. They are packed into 79 KiB of the program and unpacked when the first player joins. The code is our own.
 
@@ -39,9 +40,11 @@ A chunk takes about 10 thousandths of a second. It is made on other threads, at 
 
 ## The rules of the game
 
-One task runs the game, 20 times a second: digging, items, hunger and damage. Players' own tasks only pass on what they want to do, so there is no fighting over who may change a block first. Items lying still cost next to nothing, and with no players the whole game sleeps.
+One task runs the game, 20 times a second: digging, crafting, items, hunger, fighting and mobs. Players' own tasks only pass on what they want to do, so there is no fighting over who may change a block first. Items lying still cost next to nothing, and with no players the whole game sleeps.
 
 What every block and item is like comes from tables that are part of the program: how hard it is, what it drops, its shape. They are made in advance from the official game's data and are ready to use, so nothing is read or converted at start-up. Tables and rules together made the program about a tenth larger.
+
+Mobs exist only near players. Where nobody is, they wait in the world's files, as the official game does it too. And what is [switched off](./features) is never set up in the first place.
 
 ## Many players, few messages
 
@@ -82,11 +85,12 @@ Every Minecraft release moves things around: message numbers, block numbers, sma
 | `src/login.rs` | Login and account checks |
 | `src/play.rs` | One player in the world: movement, chunks, chat limits and commands |
 | `src/players.rs` | All players together: who is online, who sees whom, and the queues |
-| `src/mechanics/` | The rules: breaking, placing, health and hunger |
+| `src/mechanics/` | The rules: breaking, placing, crafting, containers, fighting, mobs, health and hunger |
 | `src/world/` | Chunks, light and the flat world |
-| `src/world/generate/vanilla/` | The land of a seed |
+| `src/world/generate/vanilla/` | The land of a seed, and its structures |
+| `src/import.rs` | `kilocore import` |
 | `src/save/` | Worlds and players on disk |
-| `src/entities/`, `src/inventory.rs` | Items on the ground, and what players carry |
+| `src/entities/`, `src/inventory.rs` | Items, arrows and mobs, and what players carry |
 | `src/data/` | The generated tables of blocks and items |
 | `src/net/` | The protocol: messages, encryption, compression |
 | `src/net/versions/` | The generated tables for each game version |

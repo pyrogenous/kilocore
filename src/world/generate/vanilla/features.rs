@@ -17,6 +17,49 @@ use crate::world::{Biome, MIN_Y};
 use serde_json::Value as Json;
 use std::collections::HashMap;
 
+/// Steps that can be left out.
+pub const ORES: usize = 6;
+pub const PLANTS: usize = 9;
+
+/// Trees and piles that are parts of villages and camps.
+const IN_STRUCTURES: [&str; 35] = [
+    "acacia",
+    "acacia_checked",
+    "bamboo_in_structure",
+    "birch_bees_002",
+    "birch_checked",
+    "cherry_bees_005",
+    "cherry_checked",
+    "fancy_oak_bees_002",
+    "fancy_oak_checked",
+    "flower_plain",
+    "jungle_tree",
+    "mega_jungle_tree_checked",
+    "mega_pine_checked",
+    "mega_spruce_checked",
+    "oak",
+    "oak_checked",
+    "orange_poplar",
+    "pale_oak_checked",
+    "patch_berry_bush",
+    "patch_cactus",
+    "patch_taiga_grass",
+    "pile_hay",
+    "pile_ice",
+    "pile_melon",
+    "pile_pumpkin",
+    "pile_snow",
+    "pine",
+    "pine_checked",
+    "red_poplar",
+    "sculk_patch_ancient_city",
+    "spruce",
+    "spruce_checked",
+    "spruce_on_snow",
+    "super_birch_bees_0002",
+    "yellow_poplar",
+];
+
 /// One rule for where to try: it turns a place into any number of others.
 enum Rule {
     Biome,
@@ -260,6 +303,7 @@ enum Thing {
     BlueIce,
     Freeze,
     MonsterRoom,
+    Pile(Source),
     Geode(Box<Geode>),
     Magma(ground::Magma),
     Bamboo(f32),
@@ -290,6 +334,8 @@ pub struct Features {
     things: Vec<Thing>,
     /// Features that others ask for by name.
     named: HashMap<String, usize>,
+    /// The same with their rules, for those that stand in structures.
+    in_structures: HashMap<&'static str, usize>,
     /// By step; what a biome has, as a place in `steps`.
     steps: Vec<Vec<usize>>,
     biomes: Vec<Biomes>,
@@ -360,6 +406,7 @@ impl Reader<'_> {
         let state = |key: &str| super::choice::state(&v[key]);
         match kind(v) {
             "no_op" => Thing::Nothing,
+            "block_pile" => Thing::Pile(source("state_provider")),
             "tree" => Thing::Tree(Box::new(Tree::new(v, named, facts))),
             "fallen_tree" => Thing::Fallen(Fallen::new(v, named, facts)),
             "simple_block" => Thing::Block(source("to_place")),
@@ -519,6 +566,7 @@ impl Features {
             .collect();
         // Pale oaks grow it by themselves.
         reader.thing(&Json::from("pale_moss_patch"));
+        let in_structures = IN_STRUCTURES.map(|name| (name, reader.placed(&Json::from(name))));
         let steps = in_order(&lists);
         let count = order.iter().map(|b| b.0 as usize + 1).max().unwrap_or(0);
         let mut biomes: Vec<_> = (0..count)
@@ -541,6 +589,7 @@ impl Features {
             placed: reader.placed,
             things: reader.things,
             named: reader.things_by_name,
+            in_structures: in_structures.into(),
             steps,
             biomes,
             temperature: Temperature::new(),
@@ -553,11 +602,20 @@ impl Features {
     }
 
     /// Everything that starts in the region's middle chunk.
-    pub fn decorate(&self, seed: i64, w: &mut Region, traits: &[Traits]) {
+    pub fn decorate(
+        &self,
+        seed: i64,
+        w: &mut Region,
+        traits: &[Traits],
+        wanted: impl Fn(usize) -> bool,
+    ) {
         let origin = [w.chunk[0] * 16, MIN_Y, w.chunk[1] * 16];
         let (mut r, own) = Dice::for_chunk(seed, origin[0], origin[2]);
         let biomes = w.biomes();
         for (step, all) in self.steps.iter().enumerate() {
+            if !wanted(step) {
+                continue;
+            }
             let mut here = vec![false; all.len()];
             for b in &biomes {
                 let list = self.biomes.get(b.0 as usize);
@@ -573,6 +631,13 @@ impl Features {
                     self.place(*feature, w, &mut r, origin);
                 }
             }
+        }
+    }
+
+    /// Tries one that is a part of a structure.
+    pub fn place_in_structure(&self, name: &str, w: &mut Region, r: &mut Dice, p: Pos) {
+        if let Some(feature) = self.in_structures.get(name) {
+            self.place(*feature, w, r, p);
         }
     }
 
@@ -633,6 +698,7 @@ impl Features {
             Thing::BlueIce => super::ice::blue_ice(w, r, p),
             Thing::Freeze => false,
             Thing::MonsterRoom => ground::monster_room(w, r, p),
+            Thing::Pile(of) => plants::pile(w, r, p, of),
             Thing::Geode(geode) => geode.place(w, r, p),
             Thing::Magma(magma) => magma.place(w, r, p),
             Thing::Bamboo(chance) => plants::bamboo(*chance, w, r, p),

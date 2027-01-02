@@ -22,22 +22,26 @@ mod places;
 mod plants;
 mod random;
 mod region;
+mod structures;
 mod surface;
 mod tree;
 
-use super::WorldGenerator;
+pub use structures::{block_named, state_of};
+
+use super::{Parts, WorldGenerator};
 use crate::data::{BlockState, block};
-use crate::world::{Biome, Chunk, ChunkPos, HEIGHT, MIN_Y, SEA_LEVEL};
+use crate::world::{Biome, BlockPos, Chunk, ChunkPos, HEIGHT, MIN_Y, SEA_LEVEL};
 use blocks::Facts;
 use cache::Cache;
 use climate::Traits;
 use density::{Graph, Id, Sampler, Volume};
 use features::Features;
 use noise::Noise;
-use random::{Positional, Xoroshiro};
+use random::{Dice, Positional, Xoroshiro};
 use region::{Ground, Growth, Region};
 use serde_json::Value;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use structures::{Beard, Land, Structures};
 
 static DATA: &[u8] = include_bytes!("overworld.bin");
 
@@ -62,11 +66,19 @@ struct Vanilla {
     spawn_climates: Vec<[[i32; 2]; 6]>,
     grounds: Cache<Ground>,
     growths: Cache<Growth>,
+    parts: Parts,
+    structures: Option<Structures>,
+    /// The highest solid blocks of 4×4 columns, by z and x; only structures ask.
+    tops: Cache<[i32; 16]>,
 }
+
+/// The step of the game's generation in which structures are built.
+const STRUCTURES: usize = 4;
 
 /// How many chunks are remembered as the neighbours of others. Enough for the edge of
 /// the area that a player with a view distance of 10 is in.
 const REMEMBERED: usize = 400;
+const REMEMBERED_TOPS: usize = 4096;
 
 /// The blocks of a chunk while it is being made, column after column.
 pub struct Blocks {
@@ -168,7 +180,12 @@ impl Map<'_> {
 }
 
 impl Vanilla {
+    #[cfg(test)]
     pub fn new(seed: i64) -> Self {
+        Self::of_parts(seed, Parts::default())
+    }
+
+    pub fn of_parts(seed: i64, parts: Parts) -> Self {
         let data = miniz_oxide::inflate::decompress_to_vec_zlib(DATA).expect("intact data");
         let data: Value = serde_json::from_slice(&data).expect("valid data");
         let settings = &data["settings"];
@@ -232,7 +249,10 @@ impl Vanilla {
             spawn_climates: spawn_climates.collect(),
             grounds: Cache::new(REMEMBERED, 9 + 1),
             growths: Cache::new(REMEMBERED, 9),
+            tops: Cache::new(REMEMBERED_TOPS, u32::MAX),
             features: Features::new(&data, &facts, &order),
+            structures: (parts.structures.clone()).map(|pack| Structures::new(seed, pack)),
+            parts,
             facts,
             geode_noise: ground::geode_noise(seed),
             coins: random.named("minecraft:worldgen_region_random").fork(),
@@ -282,10 +302,18 @@ impl Vanilla {
     }
 
     /// Stone, water, lava and air.
-    fn fill(&self, mut sampler: Sampler, volume: Volume, aquifer: &mut aquifer::Aquifer) -> Blocks {
+    fn fill(
+        &self,
+        mut sampler: Sampler,
+        volume: Volume,
+        aquifer: &mut aquifer::Aquifer,
+        beard: &Beard,
+    ) -> Blocks {
         // Above this there is only air or the sea.
         let solid = sampler.solid_part(self.density, volume) as i32;
-        let solid = solid.max((aquifer.top() + 8 - MIN_Y) & !7).min(HEIGHT);
+        let solid = solid.max((aquifer.top() + 8 - MIN_Y) & !7);
+        let solid = solid.max((beard.top().max(MIN_Y) + 8 - MIN_Y) & !7);
+        let solid = solid.min(HEIGHT);
         let lower = Volume {
             size: [volume.size[0], solid as usize, volume.size[2]],
             ..volume
@@ -308,12 +336,26 @@ impl Vanilla {
                 for y in MIN_Y + solid..SEA_LEVEL {
                     blocks.set(x, y, z, block::WATER.state());
                 }
+                let shaped = |i: usize, d: f32| {
+                    if beard.is_empty() {
+                        return d;
+                    }
+                    d + beard.at(block_x, MIN_Y + i as i32, block_z)
+                };
+                // Without caves, everything below the surface is solid.
+                let closed = if self.parts.no_caves {
+                    let all = column.iter().enumerate();
+                    all.rev().find(|(i, d)| shaped(*i, **d) > 0.0).map(|f| f.0)
+                } else {
+                    None
+                };
                 for (i, d) in column.iter().enumerate() {
                     let y = MIN_Y + i as i32;
-                    let state = if *d > 0.0 {
+                    let d = shaped(i, *d);
+                    let state = if d > 0.0 || closed.is_some_and(|top| i < top) {
                         Some(stone)
                     } else {
-                        aquifer.block(block_x, y, block_z, f64::from(*d))
+                        aquifer.block(block_x, y, block_z, f64::from(d))
                     };
                     let state = state.unwrap_or(stone);
                     if !state.is_air() {
@@ -323,6 +365,52 @@ impl Vanilla {
             }
         }
         blocks
+    }
+
+    /// The highest solid block of a column as it is before anything else is done to it.
+    fn top(&self, x: i32, z: i32) -> i32 {
+        let tops = self.tops.get((x >> 2, z >> 2), || {
+            let volume = Volume {
+                min: [x & !3, MIN_Y, z & !3],
+                step: [1; 3],
+                size: [4, HEIGHT as usize, 4],
+            };
+            let mut sampler = Sampler::new(&self.graph);
+            let solid = sampler.solid_part(self.density, volume).max(8);
+            let lower = Volume {
+                size: [4, solid, 4],
+                ..volume
+            };
+            let density = sampler.volume(self.density, lower);
+            std::array::from_fn(|i| {
+                let top = density.column(i % 4, i / 4).iter().rposition(|d| *d > 0.0);
+                top.map_or(MIN_Y - 1, |y| y as i32 + MIN_Y)
+            })
+        });
+        tops[((z & 3) * 4 + (x & 3)) as usize]
+    }
+
+    fn biome_at(&self, [x, y, z]: [i32; 3]) -> Biome {
+        let mut points = density::Points::new(&self.graph);
+        let at = std::array::from_fn(|i| {
+            self.climate.get(i).map_or(0, |id| {
+                climate::quantize(points.get(*id, x & !3, y & !3, z & !3))
+            })
+        });
+        self.biomes.find(&at, &mut climate::Last::default())
+    }
+
+    /// The structures around a chunk.
+    fn structures_near(&self, at: ChunkPos) -> Vec<Arc<structures::Start>> {
+        let Some(structures) = &self.structures else {
+            return Vec::new();
+        };
+        let land = Land {
+            surface: &|x, z| (self.top(x, z) + 1).max(SEA_LEVEL),
+            floor: &|x, z| self.top(x, z) + 1,
+            biome: &|p| self.biome_at(p),
+        };
+        structures.near(at, &land)
     }
 
     /// The ground; `seen` is called after each step.
@@ -340,26 +428,40 @@ impl Vanilla {
             volume.min,
             volume.size.map(|s| s as i32),
         );
-        let mut blocks = self.fill(Sampler::new(&self.graph), volume, &mut aquifer);
+        let starts = self.structures_near((x, z));
+        let mut beard = Beard::default();
+        for start in &starts {
+            start.press((x, z), &mut beard);
+        }
+        let sampler = Sampler::new(&self.graph);
+        let mut blocks = self.fill(sampler, volume, &mut aquifer, &beard);
         seen(&blocks);
         let mut place = surface::Place::new(&self.surface, &self.graph, &map, volume);
         self.surface.build(&mut place, &mut blocks);
         seen(&blocks);
-        carve::carve(
-            &self.carvers,
-            self.seed,
-            [x, z],
-            &mut blocks,
-            &mut aquifer,
-            &mut place,
-        );
+        if !self.parts.no_caves {
+            carve::carve(
+                &self.carvers,
+                self.seed,
+                [x, z],
+                &mut blocks,
+                &mut aquifer,
+                &mut place,
+            );
+        }
         seen(&blocks);
+        let extras = match &self.structures {
+            Some(s) if !starts.is_empty() => s.build((x, z), &starts, &mut blocks),
+            _ => Default::default(),
+        };
         let cells = (0..16).flat_map(|i| {
             let first = ((i / 4 + 1) * Map::SIDE + i % 4 + 1) * CELLS_UP;
             &map.cells[first..][..CELLS_UP]
         });
         let cells = cells.copied().collect();
-        Ground::new(&self.facts, &blocks.states, blocks.heights, cells)
+        let mut ground = Ground::new(&self.facts, &blocks.states, blocks.heights, cells);
+        ground.extras = extras;
+        ground
     }
 
     /// The chunk and its neighbours with what grows from the chunk.
@@ -378,7 +480,21 @@ impl Vanilla {
             coins,
             &cell_of,
         );
-        self.features.decorate(self.seed, &mut region, &self.traits);
+        let wanted = |step: usize| match step {
+            features::ORES => !self.parts.no_ores,
+            features::PLANTS => !self.parts.no_plants,
+            _ => true,
+        };
+        let (mut dice, own) = Dice::for_chunk(self.seed, x * 16, z * 16);
+        dice.start_feature(own, 0, STRUCTURES);
+        for start in self.structures_near((x, z)) {
+            for (name, at) in start.plants((x, z)) {
+                self.features
+                    .place_in_structure(name, &mut region, &mut dice, at);
+            }
+        }
+        self.features
+            .decorate(self.seed, &mut region, &self.traits, wanted);
         then(region)
     }
 
@@ -481,7 +597,17 @@ impl Vanilla {
             });
             cells.into()
         });
-        Chunk::from_states(&ordered, biomes)
+        let mut chunk = Chunk::from_states(&ordered, biomes);
+        for (p, data) in &ground.extras.contents {
+            let p = BlockPos::new(p[0], p[1], p[2]);
+            let block = chunk.get((p.x & 15) as usize, p.y, (p.z & 15) as usize);
+            chunk.set_contents(p, crate::save::chunk::contents_of(data, block.block()));
+        }
+        if let Some(s) = &self.structures {
+            s.fill_dungeons(&mut chunk, (x, z));
+        }
+        chunk.settlers = ground.extras.mobs.clone();
+        chunk
     }
 
     fn spawn(&self) -> Option<[i32; 3]> {
@@ -508,13 +634,15 @@ impl Vanilla {
 /// needed, so that a server starts at once, and forgotten when nobody plays.
 pub struct Natural {
     seed: i64,
+    parts: Parts,
     made: Mutex<Option<Arc<Vanilla>>>,
 }
 
 impl Natural {
-    pub fn new(seed: i64) -> Self {
+    pub fn new(seed: i64, parts: Parts) -> Self {
         Self {
             seed,
+            parts,
             made: Mutex::default(),
         }
     }
@@ -524,7 +652,7 @@ impl Natural {
     }
 
     fn get(&self) -> Arc<Vanilla> {
-        let make = || Arc::new(Vanilla::new(self.seed));
+        let make = || Arc::new(Vanilla::of_parts(self.seed, self.parts.clone()));
         self.lock().get_or_insert_with(make).clone()
     }
 }
@@ -543,6 +671,10 @@ impl WorldGenerator for Natural {
         if let Some(made) = made {
             made.grounds.forget_old();
             made.growths.forget_old();
+            made.tops.forget_old();
+            if let Some(s) = &made.structures {
+                s.forget_old();
+            }
         }
     }
 
@@ -754,6 +886,41 @@ mod tests {
         for ((ours, game), (n, at)) in kinds.iter().take(40) {
             println!("{n} ours {ours}, game {game}, first at {at:?}");
         }
+    }
+
+    /// What is switched off is not there, and nothing else is missing.
+    #[test]
+    fn parts_can_be_left_out() {
+        let count = |parts: Parts| {
+            let g = Vanilla::of_parts(0, parts);
+            // Lush and dripstone caves under a taiga.
+            let chunk = g.generate(5271, 561);
+            let [mut ores, mut plants, mut caves] = [0; 3];
+            for (x, z) in (0..256).map(|i| (i % 16, i / 16)) {
+                for y in MIN_Y..200 {
+                    let s = chunk.get(x, y, z);
+                    let name = s.block().name();
+                    ores += usize::from(name.ends_with("_ore"));
+                    plants += usize::from(name.ends_with("_log") || name.ends_with("_leaves"));
+                    caves += usize::from(s.is_air() && y < 40);
+                }
+            }
+            println!("{ores} ores, {plants} plants, {caves} caves");
+            [ores > 0, plants > 0, caves > 0]
+        };
+        let with = |no_ores, no_plants, no_caves| {
+            let structures = None;
+            count(Parts {
+                no_caves,
+                no_ores,
+                no_plants,
+                structures,
+            })
+        };
+        assert_eq!(with(false, false, false), [true, true, true]);
+        assert_eq!(with(true, false, false), [false, true, true]);
+        assert_eq!(with(false, true, false), [true, false, true]);
+        assert_eq!(with(false, false, true), [true, true, false]);
     }
 
     /// How long the steps take.

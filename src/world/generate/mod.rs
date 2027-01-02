@@ -6,14 +6,25 @@
 mod flat;
 #[cfg(test)]
 mod hills;
+pub mod pack;
 mod vanilla;
 
-pub use flat::Flat;
+pub use flat::{Flat, Void};
 #[cfg(test)]
 pub use hills::Hills;
-pub use vanilla::Natural;
+pub use vanilla::{Natural, block_named, state_of};
 
 use super::Chunk;
+
+/// Parts of natural land that can be left out.
+#[derive(Clone, Default)]
+pub struct Parts {
+    pub no_caves: bool,
+    pub no_ores: bool,
+    pub no_plants: bool,
+    /// The game's structures, if they are wanted.
+    pub structures: Option<std::sync::Arc<pack::Pack>>,
+}
 
 pub trait WorldGenerator: Send + Sync {
     /// The chunk at this position (in chunks). Must not depend on anything else.

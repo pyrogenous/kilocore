@@ -73,7 +73,6 @@ impl From<[Biome; CELLS]> for Biomes {
 }
 
 impl Biomes {
-    #[cfg(test)]
     pub fn get(&self, i: usize) -> Biome {
         match self {
             Biomes::Uniform(b) => *b,

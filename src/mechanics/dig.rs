@@ -1,12 +1,13 @@
 //! Breaking blocks: how long it takes, what drops, and what falls with them.
 
+use super::windows::packed;
 use super::{emptied, in_reach, other_half, place};
 use crate::data::{BlockState, Place};
-use crate::inventory::ItemStack;
+use crate::inventory::{ItemStack, Menu};
 use crate::net::game::{self, DigStep};
 use crate::net::play::GameMode;
 use crate::players::Hub;
-use crate::world::BlockPos;
+use crate::world::{BlockPos, menu_of};
 
 /// A client that says it is done may be this far ahead of the server.
 const TOLERANCE: f32 = 0.7;
@@ -26,7 +27,8 @@ pub struct Dig {
 impl Hub {
     pub(super) fn dig(&mut self, i: usize, step: DigStep, pos: BlockPos, seq: i32) {
         let mode = self.entries[i].state.mode;
-        let allowed = matches!(mode, GameMode::Survival | GameMode::Creative)
+        let allowed = self.features.building
+            && matches!(mode, GameMode::Survival | GameMode::Creative)
             && in_reach(self.eye(i), pos, mode);
         match step {
             DigStep::Abort => self.stop_digging(i),
@@ -162,7 +164,14 @@ impl Hub {
             enc.add(|b| game::block_break_effect(b, v, pos, state))
                 .finish()
         });
+        // A shulker box takes along what is in it.
+        let shulker = menu_of(state.block()) == Some(Menu::Shulker);
+        let inside = self.world.contents(pos).filter(|_| shulker);
         self.change(pos, emptied(state));
+        if let Some(inside) = inside {
+            let item = ItemStack::new(state.block().item(), 1);
+            return self.pop(pos, packed(item, &inside));
+        }
         let mut parts = vec![(pos, state)];
         if let Some(step) = other_half(state) {
             let half = pos.offset(step);
@@ -181,6 +190,19 @@ impl Hub {
                 self.pop(at, s);
             }
         }
+    }
+
+    /// An explosion breaks a block, which drops something with the given chance.
+    pub(super) fn blast(&mut self, pos: BlockPos, chance: f32) {
+        let state = self.world.block(pos);
+        if state.is_air() {
+            return; // went with its other half
+        }
+        let drops = self.rng.unit() < chance;
+        // As if dug with the best tool.
+        let tool = drops.then_some(crate::data::item::NETHERITE_PICKAXE);
+        self.remove_block(pos, state, None, tool);
+        self.update_around(pos);
     }
 
     fn roll_drops(&mut self, state: BlockState, tool: crate::data::ItemId) -> Vec<ItemStack> {

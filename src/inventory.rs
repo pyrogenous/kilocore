@@ -1,10 +1,11 @@
 //! A player's inventory and what clicks in its window do.
 //!
 //! The server runs every click itself and compares the outcome with the one the client
-//! predicted; nothing the client claims is taken over. Chests, crafting and furnaces
-//! will be further windows whose slots continue into these.
+//! predicted; nothing the client claims is taken over. Chests, crafting tables and
+//! furnaces are further windows ([`Menu`]) whose slots continue into these.
 
-use crate::data::{ItemId, Wear};
+use crate::data::game::{self, Cooking};
+use crate::data::{ItemId, Wear, item};
 
 /// Slots of the inventory window, as the protocol numbers them.
 pub const SLOTS: usize = 46;
@@ -16,14 +17,16 @@ pub const OFFHAND: usize = 45;
 /// Slot number of a click outside the window.
 const OUTSIDE: i16 = -999;
 
-/// Damage is the only component kept: names, enchantments and the like need more than
-/// a number and are dropped for now.
+/// Damage is the component that changes all the time. Names, enchantments and the like
+/// are rare: they are kept once, in [`extras`], and a stack only has their number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ItemStack {
     pub item: ItemId,
     /// 0 only in the empty stack.
     pub count: u8,
     pub damage: u16,
+    /// 0 for an ordinary item.
+    pub extra: u16,
 }
 
 impl ItemStack {
@@ -31,6 +34,7 @@ impl ItemStack {
         item: ItemId(0),
         count: 0,
         damage: 0,
+        extra: 0,
     };
 
     /// `count` is limited to what fits in one stack.
@@ -46,6 +50,7 @@ impl ItemStack {
             item,
             count: count.min(item.max_stack()),
             damage: damage.min(item.max_damage()),
+            extra: 0,
         }
     }
 
@@ -55,7 +60,7 @@ impl ItemStack {
 
     /// The same kind of thing, so the two can share a stack.
     pub fn stacks_with(self, other: ItemStack) -> bool {
-        !self.is_empty() && self.item == other.item && self.damage == other.damage
+        !self.is_empty() && self.sized(1) == other.sized(1)
     }
 
     /// Takes up to `n` items off the stack.
@@ -99,7 +104,7 @@ impl Claim {
         Self {
             item: s.item,
             count: s.count,
-            special: s.damage > 0,
+            special: s.damage > 0 || s.extra > 0,
         }
     }
 }
@@ -131,7 +136,7 @@ pub struct Click {
 struct Drag {
     /// 0 none, 1 evenly, 2 one each, 3 full stacks (creative).
     kind: u8,
-    slots: u64,
+    slots: u128,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -158,22 +163,162 @@ impl Default for Inventory {
     }
 }
 
-/// Whether a slot takes this item at all, and how many.
-fn room(slot: usize, item: ItemId) -> u8 {
-    match slot {
-        0 => 0, // only crafting puts something here
-        5..=8 => {
-            let fits = match item.wear() {
-                Some(Wear::Head) => 5,
-                Some(Wear::Chest) => 6,
-                Some(Wear::Legs) => 7,
-                Some(Wear::Feet) => 8,
-                None => 0,
-            };
-            (fits == slot) as u8
+/// What a window is for. The numbers of its slots start with its own; those of the
+/// player's inventory follow, without armor and off hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Menu {
+    /// The player's own, which is always there.
+    Inventory,
+    /// Rows of nine: chests, barrels.
+    Rows(u8),
+    Shulker,
+    /// Dispensers and droppers.
+    Square,
+    Hopper,
+    Crafting,
+    Furnace(Cooking),
+    Smithing,
+}
+
+/// Where items can be taken from a furnace, and a smithing table.
+const COOKED: usize = 2;
+const SMITHED: usize = 3;
+
+impl Menu {
+    /// Slots before those of the player.
+    pub fn size(self) -> usize {
+        match self {
+            Menu::Inventory => SLOTS,
+            Menu::Rows(n) => n as usize * 9,
+            Menu::Shulker => 27,
+            Menu::Square => 9,
+            Menu::Hopper => 5,
+            Menu::Crafting => 10,
+            Menu::Furnace(_) => 3,
+            Menu::Smithing => 4,
         }
-        _ => item.max_stack(),
     }
+
+    /// The name in the menu registry, which has the same numbers in every version.
+    pub fn kind(self) -> i32 {
+        match self {
+            Menu::Inventory => -1,
+            Menu::Rows(n) => n as i32 - 1,
+            Menu::Square => 6,
+            Menu::Furnace(Cooking::Blasting) => 10,
+            Menu::Crafting => 12,
+            Menu::Furnace(Cooking::Smoking) => 22,
+            Menu::Furnace(_) => 14,
+            Menu::Hopper => 16,
+            Menu::Shulker => 20,
+            Menu::Smithing => 21,
+        }
+    }
+
+    /// The crafting grid: its first slot and its columns.
+    fn grid(self) -> Option<(usize, usize)> {
+        match self {
+            Menu::Inventory => Some((1, 2)),
+            Menu::Crafting => Some((1, 3)),
+            _ => None,
+        }
+    }
+
+    /// Slots that only the game puts something into, by using up others.
+    fn result(self) -> Option<usize> {
+        match self {
+            Menu::Inventory | Menu::Crafting => Some(0),
+            Menu::Smithing => Some(SMITHED),
+            _ => None,
+        }
+    }
+
+    /// Whether a slot takes this item at all, and how many.
+    fn room(self, slot: usize, item: ItemId) -> u8 {
+        let fits = match (self, slot) {
+            _ if slot >= self.size() => true,
+            (Menu::Inventory, 5..=8) => {
+                let fits = match item.wear() {
+                    Some(Wear::Head) => 5,
+                    Some(Wear::Chest) => 6,
+                    Some(Wear::Legs) => 7,
+                    Some(Wear::Feet) => 8,
+                    None => 0,
+                };
+                return (fits == slot) as u8;
+            }
+            _ if self.result() == Some(slot) => false,
+            (Menu::Furnace(_), 1) => item.fuel().is_some() || item == item::BUCKET,
+            (Menu::Furnace(_), COOKED) => false,
+            (Menu::Shulker, _) => !is_shulker_box(item),
+            (Menu::Smithing, _) => game::smithing_takes(slot, item),
+            _ => true,
+        };
+        if fits { item.max_stack() } else { 0 }
+    }
+}
+
+fn is_shulker_box(i: ItemId) -> bool {
+    i.block().is_some_and(|b| b.name().ends_with("shulker_box"))
+}
+
+/// What makes the result of a window, if anything does.
+fn result_of(menu: Menu, slots: &[ItemStack]) -> ItemStack {
+    if menu == Menu::Smithing {
+        let Some(to) = game::smithed([0, 1, 2].map(|i| slots[i].item)) else {
+            return ItemStack::EMPTY;
+        };
+        // It is still the same tool.
+        return ItemStack {
+            item: to,
+            count: 1,
+            ..slots[1]
+        };
+    }
+    let Some((first, width)) = menu.grid() else {
+        return ItemStack::EMPTY;
+    };
+    let grid = &slots[first..first + width * width];
+    let items: Vec<ItemId> = grid.iter().map(|s| s.item).collect();
+    if let Some((item, count)) = game::crafted(&items, width) {
+        return ItemStack::new(item, count);
+    }
+    // Two worn tools of the same kind make a better one.
+    let mut used = grid.iter().filter(|s| !s.is_empty());
+    if let (Some(a), Some(b), None) = (used.next(), used.next(), used.next())
+        && a.item == b.item
+        && a.item.max_damage() > 0
+    {
+        let max = a.item.max_damage() as u32;
+        let left = |s: &ItemStack| max - s.damage as u32;
+        let left = (left(a) + left(b) + max / 20).min(max);
+        return ItemStack::with_damage(a.item, 1, (max - left) as u16);
+    }
+    ItemStack::EMPTY
+}
+
+/// A click in progress: every slot of the window, those of the player included.
+struct Board<'a> {
+    menu: Menu,
+    slots: Vec<ItemStack>,
+    /// Not in the slots of windows other than the player's own.
+    offhand: ItemStack,
+    carried: ItemStack,
+    drag: &'a mut Drag,
+    creative: bool,
+    crafts: bool,
+    thrown: Vec<ItemStack>,
+}
+
+/// How a click ended.
+pub struct Clicked {
+    /// Items that leave the window.
+    pub thrown: Vec<ItemStack>,
+    /// The client ended up with something else than the server and needs the whole
+    /// window.
+    pub wrong: bool,
+    /// The result slot as it is now, if the client could not know it.
+    pub result: Option<(usize, ItemStack)>,
 }
 
 impl Inventory {
@@ -288,6 +433,7 @@ impl Inventory {
     /// Returns what did not fit.
     pub fn close(&mut self) -> Vec<ItemStack> {
         self.drag = Drag::default();
+        self.set(0, ItemStack::EMPTY);
         let mut loose = vec![std::mem::take(&mut self.carried)];
         for i in GRID {
             loose.push(self.slots[i]);
@@ -301,7 +447,8 @@ impl Inventory {
     /// Empties everything and returns it.
     pub fn take_all(&mut self) -> Vec<ItemStack> {
         let mut all = vec![std::mem::take(&mut self.carried)];
-        for i in 0..SLOTS {
+        self.slots[0] = ItemStack::EMPTY;
+        for i in 1..SLOTS {
             all.push(self.slots[i]);
             self.set(i, ItemStack::EMPTY);
         }
@@ -337,71 +484,207 @@ impl Inventory {
         }
     }
 
-    /// Runs a click. Returns the items thrown out of the window, and whether the client
-    /// ended up with something else than the server and needs the whole window.
-    pub fn click(&mut self, c: &Click, creative: bool) -> (Vec<ItemStack>, bool) {
-        let before = self.slots;
-        let mut thrown = Vec::new();
-        self.run(c, creative, &mut thrown);
+    /// The parts of this inventory that other windows show, in their order.
+    pub fn shown(&self) -> impl Iterator<Item = ItemStack> {
+        self.slots[MAIN.start..HOTBAR.end].iter().copied()
+    }
+
+    /// What the crafting grid makes now. With `crafts` off, nothing.
+    #[cfg(test)]
+    pub fn update_result(&mut self, crafts: bool) {
+        let result = if crafts {
+            result_of(Menu::Inventory, &self.slots)
+        } else {
+            ItemStack::EMPTY
+        };
+        self.slots[0] = result;
+    }
+
+    /// Runs a click in the player's own window, or in another one with its contents.
+    pub fn click(
+        &mut self,
+        c: &Click,
+        other: Option<(Menu, &mut [ItemStack])>,
+        creative: bool,
+        crafts: bool,
+    ) -> Clicked {
+        let menu = other.as_ref().map_or(Menu::Inventory, |o| o.0);
+        let before: Vec<ItemStack> = match &other {
+            None => self.slots.to_vec(),
+            Some((_, own)) => own.iter().copied().chain(self.shown()).collect(),
+        };
+        let mut board = Board {
+            menu,
+            slots: before.clone(),
+            offhand: self.slots[OFFHAND],
+            carried: self.carried,
+            drag: &mut self.drag,
+            creative,
+            crafts,
+            thrown: Vec::new(),
+        };
+        board.run(c);
+        board.make_result();
+        let Board {
+            slots,
+            offhand,
+            carried,
+            mut thrown,
+            ..
+        } = board;
         thrown.retain(|s| !s.is_empty());
 
-        let mut client = before.map(Claim::of);
+        let mut client: Vec<Claim> = before.into_iter().map(Claim::of).collect();
         for (slot, claim) in &c.changed {
             if let Some(s) = usize::try_from(*slot).ok().and_then(|s| client.get_mut(s)) {
                 *s = *claim;
             }
         }
-        let wrong = client != self.slots.map(Claim::of) || c.carried != Claim::of(self.carried);
+        let differs = |i: &usize| client[*i] != Claim::of(slots[*i]);
+        let made = menu.result().filter(differs).map(|i| (i, slots[i]));
+        let wrong = (0..slots.len()).any(|i| Some(i) != menu.result() && differs(&i))
+            || c.carried != Claim::of(carried);
+        self.carried = carried;
+        match other {
+            None => self.slots.copy_from_slice(&slots),
+            Some((_, own)) => {
+                let (first, rest) = slots.split_at(own.len());
+                own.copy_from_slice(first);
+                self.slots[MAIN.start..HOTBAR.end].copy_from_slice(rest);
+                self.slots[OFFHAND] = offhand;
+            }
+        }
         self.dirty = 0;
-        (thrown, wrong)
+        Clicked {
+            thrown,
+            wrong,
+            result: made,
+        }
+    }
+}
+
+impl Board<'_> {
+    fn make_result(&mut self) {
+        if let Some(i) = self.menu.result() {
+            self.slots[i] = if self.crafts {
+                result_of(self.menu, &self.slots)
+            } else {
+                ItemStack::EMPTY
+            };
+        }
     }
 
-    fn run(&mut self, c: &Click, creative: bool, thrown: &mut Vec<ItemStack>) {
-        if c.kind == ClickKind::Drag {
-            return self.drag(c, creative);
+    /// The result was taken: one of everything that made it is gone.
+    fn use_up(&mut self) {
+        let parts = match self.menu.grid() {
+            Some((first, width)) => first..first + width * width,
+            None => 0..SMITHED,
+        };
+        for i in parts {
+            let s = &mut self.slots[i];
+            if s.is_empty() {
+                continue;
+            }
+            let mut left = ItemStack::new(game::remainder(s.item), 1);
+            s.split(1);
+            if s.is_empty() {
+                *s = left;
+            } else {
+                self.move_to(&mut left, self.player(), false);
+                self.thrown.push(left);
+            }
         }
-        self.drag = Drag::default();
+        self.make_result();
+    }
+
+    /// Main inventory and hotbar in this window.
+    fn player(&self) -> std::ops::Range<usize> {
+        let main = self.main();
+        main.start..main.end + 9
+    }
+
+    fn main(&self) -> std::ops::Range<usize> {
+        match self.menu {
+            Menu::Inventory => MAIN,
+            m => m.size()..m.size() + 27,
+        }
+    }
+
+    fn hotbar(&self) -> std::ops::Range<usize> {
+        let end = self.main().end;
+        end..end + 9
+    }
+
+    fn room(&self, slot: usize, item: ItemId) -> u8 {
+        self.menu.room(slot, item)
+    }
+
+    fn set(&mut self, slot: usize, s: ItemStack) {
+        self.slots[slot] = s;
+    }
+
+    fn run(&mut self, c: &Click) {
+        if c.kind == ClickKind::Drag {
+            return self.drag(c);
+        }
+        *self.drag = Drag::default();
         if c.slot == OUTSIDE {
             if c.kind == ClickKind::Pickup {
                 let n = if c.button == 0 { u8::MAX } else { 1 };
-                thrown.push(self.carried.split(n));
+                let s = self.carried.split(n);
+                self.thrown.push(s);
             }
             return;
         }
-        let Some(slot) = usize::try_from(c.slot).ok().filter(|s| *s < SLOTS) else {
+        let Some(slot) = usize::try_from(c.slot)
+            .ok()
+            .filter(|s| *s < self.slots.len())
+        else {
             return;
         };
+        if self.menu.result() == Some(slot) {
+            return self.take_result(c);
+        }
         match c.kind {
             ClickKind::Pickup if matches!(c.button, 0 | 1) => self.pickup(slot, c.button == 1),
             ClickKind::QuickMove => self.quick_move(slot),
             ClickKind::Swap => {
                 let other = match c.button {
-                    0..=8 => HOTBAR.start + c.button as usize,
-                    40 => OFFHAND,
+                    0..=8 => Some(self.hotbar().start + c.button as usize),
+                    40 if self.menu == Menu::Inventory => Some(OFFHAND),
+                    40 => None,
                     _ => return,
                 };
-                let (a, b) = (self.slots[slot], self.slots[other]);
-                if !b.is_empty() && room(slot, b.item) < b.count {
+                let a = self.slots[slot];
+                let b = other.map_or(self.offhand, |o| self.slots[o]);
+                if !b.is_empty() && self.room(slot, b.item) < b.count {
                     return;
                 }
                 self.set(slot, b);
-                self.set(other, a);
+                match other {
+                    Some(o) => self.set(o, a),
+                    None => self.offhand = a,
+                }
             }
-            ClickKind::Clone if creative && self.carried.is_empty() => {
+            ClickKind::Clone if self.creative && self.carried.is_empty() => {
                 let s = self.slots[slot];
-                self.carried = ItemStack::with_damage(s.item, u8::MAX, s.damage);
+                self.carried = s.sized(s.item.max_stack().min(s.count.saturating_mul(99)));
             }
             ClickKind::Throw if self.carried.is_empty() => {
                 let mut s = self.slots[slot];
-                thrown.push(s.split(if c.button == 0 { 1 } else { u8::MAX }));
+                let part = s.split(if c.button == 0 { 1 } else { u8::MAX });
+                self.thrown.push(part);
                 self.set(slot, s);
             }
             ClickKind::PickupAll if !self.carried.is_empty() && self.slots[slot].is_empty() => {
                 // Stacks that are not full first.
                 for full in [false, true] {
-                    for i in 1..SLOTS {
+                    for i in 0..self.slots.len() {
                         let mut s = self.slots[i];
-                        if s.stacks_with(self.carried) && (s.count >= s.item.max_stack()) == full {
+                        if Some(i) != self.menu.result()
+                            && s.stacks_with(self.carried)
+                            && (s.count >= s.item.max_stack()) == full
+                        {
                             self.carried.fill(&mut s, u8::MAX);
                             self.set(i, s);
                         }
@@ -415,7 +698,7 @@ impl Inventory {
     /// Left (everything) or right (half, or one) click on a slot.
     fn pickup(&mut self, slot: usize, right: bool) {
         let mut s = self.slots[slot];
-        let room = room(slot, self.carried.item);
+        let room = self.room(slot, self.carried.item);
         if self.carried.is_empty() {
             let n = if right { s.count.div_ceil(2) } else { s.count };
             self.carried = s.split(n);
@@ -440,26 +723,106 @@ impl Inventory {
         self.set(slot, s);
     }
 
-    /// Shift-click: to the other part of the inventory, or on the body.
+    /// A click on what the window makes. It can only be taken, and all at once.
+    fn take_result(&mut self, c: &Click) {
+        let made = self.slots[self.menu.result().unwrap_or(0)];
+        if made.is_empty() {
+            return;
+        }
+        match c.kind {
+            ClickKind::Pickup if matches!(c.button, 0 | 1) => {
+                let mut left = made;
+                let fits = self.carried.is_empty()
+                    || self.carried.stacks_with(made)
+                        && self.carried.count as u32 + made.count as u32
+                            <= made.item.max_stack() as u32;
+                if fits {
+                    self.carried.fill(&mut left, u8::MAX);
+                    self.use_up();
+                }
+            }
+            ClickKind::QuickMove => {
+                // As often as there is enough for it, and a place.
+                for _ in 0..64 {
+                    let mut left = self.slots[self.menu.result().unwrap_or(0)];
+                    if !left.stacks_with(made) {
+                        break;
+                    }
+                    self.move_to(&mut left, self.player(), true);
+                    if left.count == made.count {
+                        break;
+                    }
+                    self.thrown.push(left);
+                    self.use_up();
+                }
+            }
+            ClickKind::Swap if matches!(c.button, 0..=8) => {
+                let to = self.hotbar().start + c.button as usize;
+                if self.slots[to].is_empty() {
+                    self.set(to, made);
+                    self.use_up();
+                }
+            }
+            ClickKind::Throw if self.carried.is_empty() => {
+                self.thrown.push(made);
+                self.use_up();
+            }
+            ClickKind::Clone if self.creative && self.carried.is_empty() => {
+                self.carried = ItemStack::new(made.item, u8::MAX);
+            }
+            _ => {}
+        }
+    }
+
+    /// Shift-click: to the other part of the window, or on the body.
     fn quick_move(&mut self, slot: usize) {
         let mut s = self.slots[slot];
         if s.is_empty() {
             return;
         }
-        let worn = ARMOR.clone().find(|&a| room(a, s.item) > 0);
-        if !ARMOR.contains(&slot)
-            && slot >= ARMOR.end
-            && let Some(a) = worn
-            && self.slots[a].is_empty()
-        {
-            self.set(a, s.split(1));
-        } else {
-            let to = match slot {
-                _ if MAIN.contains(&slot) => HOTBAR,
-                _ if HOTBAR.contains(&slot) => MAIN,
-                _ => MAIN.start..HOTBAR.end,
-            };
-            self.move_to(&mut s, to, slot == 0);
+        let (main, hotbar) = (self.main(), self.hotbar());
+        let mine = self.player().contains(&slot);
+        let before = s.count;
+        let own = self.menu.size();
+        match self.menu {
+            Menu::Inventory => {
+                let worn = ARMOR.clone().find(|&a| self.room(a, s.item) > 0);
+                if slot >= ARMOR.end
+                    && let Some(a) = worn
+                    && self.slots[a].is_empty()
+                {
+                    let one = s.split(1);
+                    self.set(a, one);
+                } else if !mine {
+                    self.move_to(&mut s, self.player(), false);
+                }
+            }
+            Menu::Rows(_) | Menu::Shulker | Menu::Square | Menu::Hopper => {
+                if mine {
+                    self.move_to(&mut s, 0..own, false);
+                } else {
+                    self.move_to(&mut s, self.player(), true);
+                }
+                // These windows do not sort between main inventory and hotbar.
+                return self.set(slot, s);
+            }
+            _ if !mine => {
+                let last = matches!(self.menu, Menu::Furnace(_)) && slot == COOKED;
+                self.move_to(&mut s, self.player(), last);
+            }
+            Menu::Crafting => self.move_to(&mut s, 1..own, false),
+            Menu::Furnace(kind) => {
+                if game::cooked(kind, s.item).is_some() {
+                    self.move_to(&mut s, 0..1, false);
+                } else if s.item.fuel().is_some() {
+                    self.move_to(&mut s, 1..2, false);
+                }
+            }
+            Menu::Smithing => self.move_to(&mut s, 0..SMITHED, false),
+        }
+        if mine && s.count == before {
+            let to = if main.contains(&slot) { hotbar } else { main };
+            self.move_to(&mut s, to, false);
         }
         self.set(slot, s);
     }
@@ -473,34 +836,35 @@ impl Inventory {
                     i
                 };
                 let mut t = self.slots[i];
-                if t.is_empty() == free && !s.is_empty() {
-                    t.fill(s, u8::MAX);
+                let room = self.room(i, s.item);
+                if t.is_empty() == free && !s.is_empty() && room > 0 {
+                    t.fill(s, room);
                     self.set(i, t);
                 }
             }
         }
     }
 
-    fn drag(&mut self, c: &Click, creative: bool) {
+    fn drag(&mut self, c: &Click) {
         let (step, kind) = (c.button & 3, (c.button >> 2 & 3) as u8 + 1);
         let started = self.drag.kind == kind && !self.carried.is_empty();
         match step {
-            0 if kind <= 2 || kind == 3 && creative => self.drag = Drag { kind, slots: 0 },
+            0 if kind <= 2 || kind == 3 && self.creative => *self.drag = Drag { kind, slots: 0 },
             1 if started => {
-                let slot = usize::try_from(c.slot).unwrap_or(SLOTS);
-                let free = slot < SLOTS && {
+                let slot = usize::try_from(c.slot).unwrap_or(usize::MAX);
+                let free = slot < self.slots.len().min(128) && {
                     let s = self.slots[slot];
                     s.is_empty() || s.stacks_with(self.carried)
                 };
                 if free
-                    && room(slot, self.carried.item) > 0
+                    && self.room(slot, self.carried.item) > 0
                     && self.carried.count as u32 > self.drag.slots.count_ones()
                 {
                     self.drag.slots |= 1 << slot;
                 }
             }
             2 if started => {
-                let Drag { kind, slots } = std::mem::take(&mut self.drag);
+                let Drag { kind, slots } = std::mem::take(&mut *self.drag);
                 let n = slots.count_ones() as u8;
                 if n == 0 {
                     return;
@@ -515,14 +879,15 @@ impl Inventory {
                     _ => self.carried.item.max_stack(),
                 };
                 let whole = self.carried;
-                for i in (0..SLOTS).filter(|i| slots >> i & 1 != 0) {
+                for i in (0..self.slots.len()).filter(|i| slots >> i & 1 != 0) {
                     let mut part = if kind == 3 {
                         whole.sized(share)
                     } else {
                         self.carried.split(share)
                     };
                     let mut s = self.slots[i];
-                    s.fill(&mut part, room(i, whole.item));
+                    let room = self.room(i, whole.item);
+                    s.fill(&mut part, room);
                     self.set(i, s);
                     if kind < 3 && !part.is_empty() {
                         // No room for all of its share: back to the pointer.
@@ -530,7 +895,7 @@ impl Inventory {
                     }
                 }
             }
-            _ => self.drag = Drag::default(),
+            _ => *self.drag = Drag::default(),
         }
     }
 }
@@ -564,7 +929,7 @@ mod tests {
             changed: Vec::new(),
             carried: Claim::default(),
         };
-        inv.click(&c, false).0
+        inv.click(&c, None, false, true).thrown
     }
 
     /// Items of every kind, wherever they are.
@@ -589,7 +954,7 @@ mod tests {
         assert_eq!(a, stone(64), "different items never mix");
         let worn = ItemStack::with_damage(item::IRON_PICKAXE, 1, 5);
         assert!(!worn.stacks_with(ItemStack::new(item::IRON_PICKAXE, 1)));
-        assert!(size_of::<ItemStack>() <= 6);
+        assert!(size_of::<ItemStack>() <= 8);
     }
 
     #[test]
@@ -745,9 +1110,14 @@ mod tests {
             carried: claim(stone(5)),
         };
         let mut honest = inv.clone();
-        assert_eq!(honest.click(&c, false), (vec![], false));
+        let click = |inv: &mut Inventory, c: &Click| {
+            let done = inv.click(c, None, false, true);
+            assert!(done.thrown.is_empty() && done.result.is_none());
+            done.wrong
+        };
+        assert!(!click(&mut honest, &c));
         c.carried = claim(ItemStack::new(item::DIAMOND, 5));
-        assert_eq!(inv.click(&c, false), (vec![], true));
+        assert!(click(&mut inv, &c));
         assert_eq!(inv.carried, stone(5), "the claim changes nothing");
         let mut inv = with(&[(9, stone(5))]);
         c.carried = claim(stone(5));
@@ -755,8 +1125,154 @@ mod tests {
             .push((30, claim(ItemStack::new(item::DIAMOND, 64))));
         c.changed.push((-7, claim(stone(1))));
         c.changed.push((i16::MAX, claim(stone(1))));
-        assert!(inv.click(&c, false).1);
+        assert!(click(&mut inv, &c));
         assert!(inv.get(30).is_empty());
+    }
+
+    /// A click in a window with contents of its own.
+    fn click_in(
+        inv: &mut Inventory,
+        menu: Menu,
+        own: &mut [ItemStack],
+        kind: ClickKind,
+        slot: i16,
+        button: i8,
+    ) -> Vec<ItemStack> {
+        let c = Click {
+            window: 1,
+            slot,
+            button,
+            kind,
+            changed: Vec::new(),
+            carried: Claim::default(),
+        };
+        inv.click(&c, Some((menu, own)), false, true).thrown
+    }
+
+    #[test]
+    fn crafting_in_the_inventory() {
+        let logs = ItemStack::new(item::OAK_LOG, 3);
+        let mut inv = with(&[(36, logs)]);
+        click(&mut inv, ClickKind::Pickup, 36, 0);
+        click(&mut inv, ClickKind::Pickup, 1, 0);
+        let planks = |n| ItemStack::new(item::OAK_PLANKS, n);
+        assert_eq!(inv.get(0), planks(4));
+        click(&mut inv, ClickKind::Pickup, 0, 0);
+        assert_eq!((inv.carried, inv.get(1).count), (planks(4), 2));
+        // Shift-click makes as many as there are, into the end of the hotbar.
+        click(&mut inv, ClickKind::QuickMove, 0, 0);
+        assert_eq!((inv.get(44), inv.get(0)), (planks(8), ItemStack::EMPTY));
+        assert!(inv.get(1).is_empty());
+        // What is in the grid comes back, what it could have made does not.
+        click(&mut inv, ClickKind::Pickup, 1, 0);
+        assert_eq!(inv.get(0), ItemStack::new(item::OAK_BUTTON, 1));
+        click(&mut inv, ClickKind::Pickup, 1, 0);
+        for i in 1..5 {
+            click(&mut inv, ClickKind::Pickup, i, 1);
+        }
+        assert_eq!(inv.get(0), ItemStack::new(item::CRAFTING_TABLE, 1));
+        assert!(inv.close().is_empty());
+        assert_eq!(total(&inv), 12);
+        // Without the feature nothing comes out.
+        let mut inv = with(&[(1, logs)]);
+        inv.update_result(false);
+        assert!(inv.get(0).is_empty());
+        inv.update_result(true);
+        assert_eq!(inv.get(0), planks(4));
+    }
+
+    #[test]
+    fn worn_tools_and_buckets() {
+        let worn = |d| ItemStack::with_damage(item::IRON_PICKAXE, 1, d);
+        let mut inv = with(&[(1, worn(200)), (2, worn(150))]);
+        inv.update_result(true);
+        // 50 + 100 left, and 5% of 250 on top.
+        assert_eq!(inv.get(0), worn(250 - 162));
+
+        let one = |i| ItemStack::new(i, 1);
+        let mut table = vec![ItemStack::EMPTY; 10];
+        let (m, s, w) = (item::MILK_BUCKET, item::SUGAR, item::WHEAT);
+        for (i, x) in [m, m, m, s, item::EGG, s, w, w, w].into_iter().enumerate() {
+            table[i + 1] = one(x);
+        }
+        let mut inv = Inventory::default();
+        click_in(
+            &mut inv,
+            Menu::Crafting,
+            &mut table,
+            ClickKind::Pickup,
+            20,
+            0,
+        );
+        assert_eq!(table[0], one(item::CAKE));
+        click_in(
+            &mut inv,
+            Menu::Crafting,
+            &mut table,
+            ClickKind::QuickMove,
+            0,
+            0,
+        );
+        assert_eq!(inv.get(44), one(item::CAKE));
+        let left = [1, 2, 3].map(|i: usize| table[i]);
+        assert_eq!(left, [one(item::BUCKET); 3]);
+        assert!(table[4..].iter().all(|s| s.is_empty()));
+    }
+
+    #[test]
+    fn chests_and_furnaces() {
+        let menu = Menu::Rows(3);
+        let mut chest = vec![ItemStack::EMPTY; 27];
+        let mut inv = with(&[(9, stone(10)), (36, dirt(5))]);
+        use ClickKind::*;
+        // The player's slots follow those of the chest.
+        click_in(&mut inv, menu, &mut chest, QuickMove, 27, 0);
+        click_in(&mut inv, menu, &mut chest, QuickMove, 54, 0);
+        assert_eq!((chest[0], chest[1]), (stone(10), dirt(5)));
+        assert!(inv.get(9).is_empty() && inv.get(36).is_empty());
+        click_in(&mut inv, menu, &mut chest, QuickMove, 0, 0);
+        assert_eq!(inv.get(44), stone(10), "to the end of the hotbar");
+        click_in(&mut inv, menu, &mut chest, Swap, 1, 40);
+        assert_eq!((inv.get(OFFHAND), chest[1]), (dirt(5), ItemStack::EMPTY));
+        click_in(&mut inv, menu, &mut chest, Swap, 2, 8);
+        assert_eq!((inv.get(44), chest[2]), (ItemStack::EMPTY, stone(10)));
+        // Out of the window's range nothing happens.
+        click_in(&mut inv, menu, &mut chest, Pickup, 63, 0);
+        assert!(inv.carried.is_empty());
+
+        let menu = Menu::Furnace(Cooking::Smelting);
+        let mut own = vec![ItemStack::EMPTY; 3];
+        let ore = ItemStack::new(item::RAW_IRON, 4);
+        let coal = ItemStack::new(item::COAL, 2);
+        let mut inv = with(&[(9, ore), (10, coal), (11, stone(3))]);
+        for slot in [3, 4, 5] {
+            click_in(&mut inv, menu, &mut own, QuickMove, slot, 0);
+        }
+        // Stone melts too, but the place is taken: it goes to the hotbar.
+        assert_eq!(own, [ore, coal, ItemStack::EMPTY]);
+        assert_eq!(inv.get(36), stone(3));
+        // Stone does not burn, and nothing goes where the result comes out.
+        click_in(&mut inv, menu, &mut own, Pickup, 30, 0);
+        click_in(&mut inv, menu, &mut own, Pickup, 1, 0);
+        click_in(&mut inv, menu, &mut own, Pickup, 2, 0);
+        assert_eq!((own[1], own[2]), (coal, ItemStack::EMPTY));
+        assert_eq!(inv.carried, stone(3));
+    }
+
+    #[test]
+    fn smithing_keeps_the_wear() {
+        let mut own = vec![ItemStack::EMPTY; 4];
+        own[0] = ItemStack::new(item::NETHERITE_UPGRADE_SMITHING_TEMPLATE, 1);
+        own[1] = ItemStack::with_damage(item::DIAMOND_SWORD, 1, 100);
+        own[2] = ItemStack::new(item::NETHERITE_INGOT, 2);
+        let mut inv = Inventory::default();
+        let menu = Menu::Smithing;
+        click_in(&mut inv, menu, &mut own, ClickKind::Pickup, 20, 0);
+        click_in(&mut inv, menu, &mut own, ClickKind::Pickup, 3, 0);
+        let sword = ItemStack::with_damage(item::NETHERITE_SWORD, 1, 100);
+        assert_eq!(inv.carried, sword);
+        assert_eq!(own[2], ItemStack::new(item::NETHERITE_INGOT, 1));
+        assert!(own[0].is_empty() && own[1].is_empty() && own[3].is_empty());
     }
 
     #[test]
@@ -794,7 +1310,16 @@ mod tests {
                 0 => next(256) as u8 as i8,
                 _ => next(12) as i8,
             };
-            let out = click(&mut inv, kind, slot, button);
+            let c = Click {
+                window: 0,
+                slot,
+                button,
+                kind,
+                changed: Vec::new(),
+                carried: Claim::default(),
+            };
+            // Crafting does make items.
+            let out = inv.click(&c, None, false, false).thrown;
             thrown += out.iter().map(|s| s.count as u32).sum::<u32>();
             assert_eq!(
                 total(&inv) + thrown,

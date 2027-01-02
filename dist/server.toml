@@ -16,8 +16,9 @@ version_name = "kilocore 0.1"
 # Protocol number to advertise. -1 echoes the client's own protocol, so every
 # client sees the server as compatible.
 protocol = -1
+# Players who can be in the world at once; the next one is turned away.
+# The list shows this number and how many are really online.
 max_players = 20
-online_players = 0
 # Names shown when hovering the player count. Empty = no hover list.
 player_sample = []
 
@@ -45,8 +46,72 @@ online_mode = true
 compression_threshold = 256
 # A client must finish login and configuration within this time.
 timeout_ms = 30000
-# Shown to players once login and configuration are done (world loading is M3).
-disconnect_message = "&aLogin complete! &7World loading arrives in a later version."
+# Shown to players whose version can log in but not enter the world yet
+# (1.20.5 to 1.21.11): they are disconnected after configuration.
+disconnect_message = "&eThis server needs Minecraft 26.1 or newer to join the world."
+
+[world]
+# "noise": natural terrain with biomes, caves, ores and trees.
+# "flat": bedrock, two layers of dirt and one of grass.
+generator = "noise"
+# The same seed always makes the same terrain. A number, or a text in quotes.
+# Generator and seed are for new worlds: one that exists keeps its own.
+seed = 0
+# The world's folder, relative to this file, in the format of Minecraft 26.3.
+# Without one, a new world is made.
+folder = "world"
+# Changes are saved this often, and when the server stops.
+save_interval_minutes = 5
+# Chunks sent around the player, in each direction (2 to 32).
+view_distance = 6
+# For players who come for the first time: survival, creative, adventure or spectator.
+game_mode = "creative"
+# Names of players who may use /gamemode, besides those made operators with the
+# console command op. With online_mode = false anyone can join
+# under these names.
+operators = []
+# Keep-Alive packets are sent this often; a client that does not answer within
+# keep_alive_timeout_ms is disconnected.
+keep_alive_interval_ms = 10000
+keep_alive_timeout_ms = 30000
+
+[features]
+# What the server does. "vanilla" switches everything on that Kilocore can do, "lobby"
+# everything off but chat. What is off loads nothing and costs no memory.
+preset = "vanilla"
+# Single switches go over the preset: take away the # and choose true or false.
+# Breaking and placing blocks, doors and other things that react to a click.
+# building = true
+# Items on the ground: from broken blocks, mobs, and what players throw.
+# item_drops = true
+# Getting hungry, eating, and healing on a full stomach. Without it, health
+# comes back slowly by itself.
+# hunger = true
+# Damage from falling, drowning, lava, fire and cactuses.
+# damage = true
+# Players can hurt each other.
+# pvp = true
+# Crafting, in the inventory and at tables, and smithing tables.
+# crafting = true
+# Chests, barrels, hoppers, furnaces and everything else that holds items.
+# containers = true
+# Animals and villagers.
+# animals = true
+# Zombies, skeletons, creepers and the like, and damage from them.
+# monsters = true
+# The sun moves. Without it, it is always noon.
+# day_night = true
+# Villages, temples, shipwrecks and so on, in new land. They are read from the
+# game's own file: see docs/guide/structures.md.
+# structures = true
+# Caves and ravines, in new land.
+# caves = true
+# Ores and other stone in the ground, in new land.
+# ores = true
+# Trees, flowers and grass, in new land.
+# plants = true
+# Chat messages between players. Commands always work.
+# chat = true
 
 [update]
 # Look for a newer release on GitHub at startup and then every check_interval_hours

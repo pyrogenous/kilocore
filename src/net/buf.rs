@@ -121,7 +121,6 @@ impl<'a> Reader<'a> {
     }
 
     /// The next `n` bytes, borrowed.
-    #[cfg(test)]
     pub fn bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
         self.take(n)
     }
@@ -244,6 +243,16 @@ impl Body {
 
     pub fn varint(&mut self, v: i32) -> &mut Self {
         varint::encode(v, &mut self.buf);
+        self
+    }
+
+    pub fn varlong(&mut self, v: i64) -> &mut Self {
+        let mut v = v as u64;
+        while v > 0x7f {
+            self.buf.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        self.buf.push(v as u8);
         self
     }
 

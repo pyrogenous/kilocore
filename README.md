@@ -21,7 +21,7 @@ A Minecraft: Java Edition server written from scratch in Rust, built to use as l
 [Demo](https://github.com/user-attachments/assets/0a641750-d450-4724-9191-11c6fecc20be)
 
 > [!IMPORTANT]
-> Kilocore is at the sixth milestone (**M6**). Players on Minecraft 26.1 to 26.3 can explore the world of a seed together, build, collect items and survive hunger and falls, and everything is saved. There are no structures, no crafting, no containers, no mobs and no combat yet.
+> Players on Minecraft 26.1 to 26.3 can explore the world of a seed together, with its villages and other structures, build, craft, fill chests, fight monsters and each other, and everything is saved. Every part can be switched off, for example for a lobby, and worlds of the official game can be imported. Still missing are experience, enchanting, brewing and trading, flowing water, growing crops, redstone, some structures, the Nether and the End.
 
 ## Quick start
 
@@ -78,6 +78,7 @@ If a server started from `target/release` is still running on Windows, the tool 
 
 ```
 kilocore [--config <path>]                  run the server (default config: server.toml)
+kilocore import <folder> [--config <path>]  copy a world of Minecraft 1.18 or newer into the server's folder
 kilocore update [--check] [--yes] [--pre]   update to the latest release
 kilocore --version
 ```
@@ -120,6 +121,10 @@ game_mode = "creative"        # for new players: survival, creative, adventure o
 keep_alive_interval_ms = 10000
 keep_alive_timeout_ms = 30000 # a client that does not answer within this is disconnected
 
+[features]
+preset = "vanilla"            # everything on; "lobby" = everything off but chat
+# monsters = false            # single switches go over the preset
+
 [update]
 check = true
 check_interval_hours = 24     # 0 = only at startup
@@ -151,11 +156,11 @@ Clients from 1.20.5 (protocol 766) onward can log in; older ones get an "Outdate
 
 ### World and survival
 
-`generator = "noise"` makes the overworld of Minecraft 26.3 from the seed: terrain, biomes, caves, ores, trees and plants, but no structures yet. Compared with 163 chunks of the official game, terrain and caves are identical in all of them and everything that grows in 161. Where neighbouring chunks overlap, the result depends on the order they are made in, in the official game too ([details](https://docs.kilomc.org/guide/world#how-close-it-is-to-the-official-game)). `"flat"` is bedrock, two dirt and grass. Chunks nobody changed are kept up to 16 MiB and made again after that; a changed chunk owns copies of the 16×16×16 sections that differ.
+`generator = "noise"` makes the overworld of Minecraft 26.3 from the seed: terrain, biomes, caves, ores, trees and plants, and most [structures](https://docs.kilomc.org/guide/structures), which are read from the game's own file. Compared with 163 chunks of the official game, terrain and caves are identical in all of them and everything that grows in 161. Where neighbouring chunks overlap, the result depends on the order they are made in, in the official game too ([details](https://docs.kilomc.org/guide/world#how-close-it-is-to-the-official-game)). `"flat"` is bedrock, two dirt and grass. Chunks nobody changed are kept up to 16 MiB and made again after that; a changed chunk owns copies of the 16×16×16 sections that differ.
 
-Worlds are saved in vanilla's format (26.3, Anvil region files): only changed chunks, players, dropped items and operators. Normal and superflat worlds from 26.3 can be opened, and the other way round. Data Kilocore does not know, such as chest contents and entities, stays in the chunk files.
+Worlds are saved in vanilla's format (26.3, Anvil region files): only changed chunks, mobs, players, dropped items, the time and operators. `kilocore import` takes over worlds from 1.18 on, and the game can open what Kilocore saves. Data Kilocore does not know stays in the files.
 
-Blocks break with vanilla's timing, tools and drops, and take vanilla's shape when placed; reach, space, game mode and digging time are checked. Players have an inventory, health and hunger, and die of falls, drowning, lava, cactus, starvation and the void. An item keeps its count and damage but no other component. Operators (by name, so only trust them with `online_mode = true`) change modes with `/gamemode <mode> [player]`.
+Blocks break with vanilla's timing, tools and drops, and take vanilla's shape when placed; reach, space, game mode and digging time are checked. Players have an inventory, health and hunger, and die of falls, drowning, lava, cactus, starvation and the void. Crafting, smithing, containers, furnaces and hoppers work, and so do melee, bows, shields, armor and enchantments, animals, monsters and day and night. Each of these has a switch under `[features]` ([list](https://docs.kilomc.org/guide/features)). Operators (by name, so only trust them with `online_mode = true`) change modes with `/gamemode <mode> [player]`.
 
 ### Players and chat
 
@@ -226,7 +231,8 @@ On hybrid CPUs the server is pinned to one performance core and the load generat
 | M4 | Many players | Player list, entity tracking, chat, broadcasts, scaling to many concurrent players at low CPU | ✅ Done |
 | M5 | Playable core | Block and item registries, terrain, mutable chunks, breaking and placing, inventory, items, health and hunger, `/gamemode` | ✅ Done |
 | M6 | Persistence | Saving and loading worlds and player data in vanilla's format, the terrain of vanilla 26.3 from the same seed | ✅ Done |
-| Later | Vanilla systems | Structures, crafting and containers, fluids and gravity, day and night, combat, mobs, redstone | Planned |
+| M7 | Gameplay | Structures, crafting and containers, combat, mobs, day and night, a switch for every part, world import | Built, to be measured |
+| Later | Vanilla systems | Remaining structures, experience and enchanting, fluids and gravity, crops, redstone, Nether and End | Planned |
 
 ## Goals
 

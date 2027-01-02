@@ -15,6 +15,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod rules;
 mod tables;
 mod world;
 use tables::{CANONICAL, Tags};
@@ -366,6 +367,16 @@ const PLAY_CLIENTBOUND: &[&str] = &[
     "entity_event",
     "player_combat_kill",
     "player_abilities",
+    "open_screen",
+    "container_close",
+    "container_set_data",
+    "block_event",
+    "block_entity_data",
+    "hurt_animation",
+    "set_time",
+    "explode",
+    "update_recipes",
+    "sound",
 ];
 const PLAY_SERVERBOUND: &[&str] = &[
     "player_action",
@@ -381,6 +392,9 @@ const PLAY_SERVERBOUND: &[&str] = &[
     "change_game_mode",
     "pick_item_from_block",
     "player_input",
+    "container_button_click",
+    "attack",
+    "interact",
 ];
 /// Packets that were renamed: (field, direction, names from new to old).
 const PLAY_RENAMED: &[(&str, &str, &[&str])] = &[
@@ -608,6 +622,8 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(String)) -> Result<()> {
         states: Vec::new(),
         items: Vec::new(),
         items_back: Vec::new(),
+        entities: Vec::new(),
+        block_entities: Vec::new(),
     };
     if opts.version == CANONICAL {
         write_tables(opts, &reports, &tag_ids, &mut jar, &names, log)?;
@@ -661,12 +677,13 @@ fn write_tables(
     fs::write(&source, include_str!("Extract.java"))?;
     let extract = reports.dir.join("extract.tsv");
     let world = reports.dir.join("world.tsv");
+    let rules = reports.dir.join("rules.tsv");
     run_java(
         &opts.java,
         &opts.minecraft_dir,
         &opts.version,
         &reports.dir,
-        [source, extract.clone(), world.clone()].into_iter(),
+        [source, extract.clone(), world.clone(), rules.clone()].into_iter(),
     )?;
     let mut components = BTreeMap::new();
     for e in fs::read_dir(reports.dir.join("reports/minecraft/components/item"))? {
@@ -709,6 +726,29 @@ fn write_tables(
         .arg(&path)
         .status();
     log(format!("wrote {}", path.display()));
+
+    let mut files = BTreeMap::new();
+    for path in names {
+        if let Some(p) = path.strip_prefix("data/minecraft/")
+            && rules::wants(p)
+        {
+            files.insert(p.to_owned(), serde_json::from_str(&read_entry(jar, path)?)?);
+        }
+    }
+    let (src, mob_names) = rules::render(
+        &rules::Input {
+            extract: &fs::read_to_string(&rules)?,
+            builtin: &reports.builtin,
+            tags,
+            components: &components,
+            files: &files,
+            version: &opts.version,
+        },
+        log,
+    )?;
+    fs::write(dir.join("rules.rs"), src)?;
+    fs::write(dir.join("rule_names.txt"), mob_names)?;
+    log(format!("wrote {}", dir.join("rules.rs").display()));
 
     let data = world::pack(&fs::read_to_string(&world)?, names, |path| {
         Ok(serde_json::from_str(&read_entry(jar, path)?)?)
@@ -940,6 +980,8 @@ fn render(
     let _ = writeln!(s, "    states: &{:?},", remap.states);
     let _ = writeln!(s, "    items: &{:?},", remap.items);
     let _ = writeln!(s, "    items_back: &{:?},", remap.items_back);
+    let _ = writeln!(s, "    entities: &{:?},", remap.entities);
+    let _ = writeln!(s, "    block_entities: &{:?},", remap.block_entities);
     let _ = writeln!(s, "    registries: &[");
     for reg in order {
         let entries = &registries[reg];

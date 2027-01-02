@@ -8,21 +8,26 @@
 //! Each broadcast packet is encoded once per protocol, already framed and compressed,
 //! into [`Bytes`]; recipients get references to it.
 
+use crate::config::Features;
 use crate::console::HubCommand;
+use crate::data::mob;
+use crate::entities::arrows::{Arrow, Arrows};
+use crate::entities::mobs::{self, Creature, Mobs, is_cube};
 use crate::entities::{Items, SavedItem, chunk_of};
 use crate::inventory::ItemStack;
 use crate::mechanics::{State, Vitals};
 use crate::net::buf::Body;
 use crate::net::conn;
-use crate::net::game::{self, Action};
+use crate::net::game::{self, Action, Field};
 use crate::net::login::Profile;
 use crate::net::nbt;
 use crate::net::play::{self as pkt, GameMode, Pose};
 use crate::net::versions::{self, Version};
 use crate::play::{KEPT_RING, commands};
 use crate::save::PlayerData;
+use crate::save::nbt::Compound;
 use crate::text;
-use crate::world::{BlockPos, ChunkPos, Maker, World};
+use crate::world::{BlockPos, Chunk, ChunkPos, Light, Maker, World};
 use bytes::Bytes;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -50,6 +55,13 @@ const REACH: f64 = 12.0;
 const LATENCY_TRACKS: u32 = 300;
 /// Actions of one player that may wait for the hub before their task pauses.
 const MAX_PENDING: u32 = 256;
+/// Mobs move on the clients this often, as in vanilla.
+const MOB_TICKS: u32 = 3;
+/// Clients know how fast time goes; they are told what it is once a minute.
+const TIME_TICKS: u32 = 1200;
+const NOON: i64 = 6000;
+/// In the newest version's entity type registry.
+const ARROW: u16 = 6;
 /// Bytes that may wait for one client before it counts as too slow. The bytes are
 /// shared with every other recipient, so slow clients do not add up.
 const OUTBOX_LIMIT: usize = 512 * 1024;
@@ -233,6 +245,8 @@ enum Event {
     /// From the console, which waits for the answer.
     Console(HubCommand, oneshot::Sender<String>),
     Save(oneshot::Sender<Snapshot>),
+    /// The entities of a chunk were read.
+    Mobs(ChunkPos, Vec<Compound>),
     ShutDown,
 }
 
@@ -242,6 +256,8 @@ struct Snapshot {
     operators: Vec<String>,
     /// Since the last one.
     ticks: u32,
+    /// Of the sun, if it moves.
+    time: Option<i64>,
 }
 
 /// The registry shared by all connections.
@@ -262,6 +278,7 @@ pub struct Players {
     pub maker: Arc<Maker>,
     /// Those from the settings; the hub has the list that counts.
     operators: Vec<String>,
+    features: Features,
     /// Held while the world is saved.
     saving: Mutex<()>,
 }
@@ -342,8 +359,13 @@ impl Players {
             maker: Maker::new(world.clone()),
             world,
             operators: operators.to_vec(),
+            features: Features::default(),
             saving: Mutex::default(),
         }
+    }
+
+    pub fn with_features(self, features: Features) -> Self {
+        Self { features, ..self }
     }
 
     /// Players in the world right now.
@@ -412,6 +434,10 @@ impl Players {
         let chunks = self.world.save_chunks()?;
         save.save_players()?;
         save.save_items(&snapshot.items)?;
+        save.save_mobs()?;
+        if let Some(time) = snapshot.time {
+            save.save_time(time)?;
+        }
         save.save_operators(&snapshot.operators)?;
         save.touch(snapshot.ticks)?;
         Ok(chunks)
@@ -566,6 +592,15 @@ impl Entry {
         self.handle.version
     }
 
+    pub fn chunk(&self) -> ChunkPos {
+        chunk(&self.known)
+    }
+
+    /// Lower than at the last look.
+    pub fn falls(&self) -> bool {
+        self.handle.pose().pos[1] < self.known.pos[1]
+    }
+
     fn info(&mut self, v: &Version, enc: &mut Encoder) -> Bytes {
         let (h, mode) = (&self.handle, self.state.mode);
         self.info.get(v, || {
@@ -578,6 +613,8 @@ impl Entry {
     fn saved(&self) -> PlayerData {
         let mut inventory = self.state.inventory.clone();
         inventory.close();
+        let mut loose = self.state.loose();
+        loose.iter_mut().for_each(|s| inventory.add(s));
         let (pose, dead) = (self.handle.pose(), self.state.vitals.dead);
         PlayerData {
             // The dead come back where everyone starts.
@@ -585,6 +622,7 @@ impl Entry {
             rot: [pose.yaw, pose.pitch].map(|a| a as i8 as f32 * (360.0 / 256.0)),
             mode: self.state.mode,
             inventory,
+            ender: self.state.ender.clone(),
             vitals: if dead {
                 Vitals::default()
             } else {
@@ -606,6 +644,60 @@ impl Entry {
     }
 }
 
+/// The packets that show a mob to someone, where everyone else sees it.
+fn spawn_mob(m: &Creature, v: &Version, enc: &mut Encoder) -> Bytes {
+    let fields = mob_fields(m, v);
+    let (id, entity) = (m.id, m.kind.info().entity);
+    enc.add(|b| game::add_entity(b, v, id, entity, &m.known, m.motion, 0));
+    if !fields.is_empty() {
+        enc.add(|b| game::entity_data(b, v, id, &fields));
+    }
+    let weapon = mobs::weapon(m.kind);
+    if weapon.0 != 0 {
+        let hand = [(0, ItemStack::new(weapon, 1))];
+        enc.add(|b| game::equipment(b, v, id, &hand));
+    }
+    enc.finish()
+}
+
+/// What is special about how a mob looks.
+fn mob_fields(m: &Creature, v: &Version) -> Vec<Field> {
+    let mut all = Vec::new();
+    if m.burning > 0 {
+        all.push(Field::Byte(0, game::ON_FIRE));
+    }
+    if m.is_young() {
+        all.push(Field::Bool(game::YOUNG, true));
+    }
+    match m.kind {
+        mob::SHEEP if m.variant > 0 => all.push(Field::Byte(game::WOOL, m.variant)),
+        mob::CREEPER if m.fuse > 0 => all.push(Field::Int(game::SWELL, 1)),
+        k if is_cube(k) => {
+            all.push(Field::Int(v.layout.slime_size, m.variant as i32));
+        }
+        _ => {}
+    }
+    all
+}
+
+/// Arrows look where they fly.
+fn arrow_pose(a: &Arrow) -> Pose {
+    let [x, y, z] = a.motion;
+    let angle = |a: f32, b: f32| pkt::angle(a.atan2(b).to_degrees());
+    Pose {
+        yaw: angle(x, z),
+        pitch: angle(y, x.hypot(z)),
+        on_ground: a.stuck,
+        ..Pose::standing_at(a.pos)
+    }
+}
+
+fn spawn_arrow(a: &Arrow, v: &Version, enc: &mut Encoder) -> Bytes {
+    let pose = arrow_pose(a);
+    enc.add(|b| game::add_entity(b, v, a.id, ARROW, &pose, a.motion, a.owner))
+        .finish()
+}
+
 /// Where clients see an item.
 fn item_pose(pos: [f64; 3], on_ground: bool) -> Pose {
     Pose {
@@ -622,6 +714,15 @@ pub struct Hub {
     pub enc: Encoder,
     pub world: Arc<World>,
     pub items: Items,
+    pub features: Features,
+    /// Furnaces and hoppers with something to do.
+    pub machines: Vec<BlockPos>,
+    pub mobs: Mobs,
+    pub arrows: Arrows,
+    /// Light of a few chunks where mobs could appear.
+    pub lights: Vec<(Arc<Chunk>, Light)>,
+    /// Ticks since the first morning.
+    pub time: i64,
     pub rng: Rng,
     /// Game ticks since the start; they only pass while someone is online.
     pub ticks: u32,
@@ -660,6 +761,16 @@ impl Hub {
             },
             world: p.world.clone(),
             items,
+            features: p.features,
+            machines: Vec::new(),
+            mobs: Mobs::default(),
+            arrows: Arrows::default(),
+            lights: Vec::new(),
+            time: if p.features.day_night {
+                p.world.save().time()
+            } else {
+                NOON
+            },
             rng: Rng(0x2545_f491),
             ticks: 0,
             players: p.clone(),
@@ -703,14 +814,23 @@ impl Hub {
                     for e in &self.entries {
                         self.world.save().keep_player(e.handle.uuid(), e.saved());
                     }
+                    let chunks: Vec<_> = self.mobs.chunks.keys().copied().collect();
+                    self.store_mobs(&chunks, false);
                     let _ = answer.send(Snapshot {
+                        time: self.features.day_night.then_some(self.time),
                         items: self.items.saved(),
                         operators: self.added_operators.clone(),
                         ticks: self.ticks.wrapping_sub(self.saved_ticks),
                     });
                     self.saved_ticks = self.ticks;
                 }
+                Event::Mobs(at, list) => self.mobs_loaded(at, list),
                 Event::Leave(h) => self.leave(&h),
+                Event::Chat(from, _) if !self.features.chat => {
+                    if let Some(i) = self.index_of(&from) {
+                        self.tell(i, "Chat is switched off on this server.");
+                    }
+                }
                 Event::Chat(from, message) => {
                     tracing::info!("<{}> {message}", from.profile.name);
                     self.say(&json!(format!("<{}> {message}", from.profile.name)));
@@ -904,7 +1024,8 @@ impl Hub {
         );
     }
 
-    fn show_item(&mut self, at: [f64; 3], encode: impl Fn(&mut Encoder, &Version) -> Bytes) {
+    /// To everyone who sees things at a place.
+    pub fn show_near(&mut self, at: [f64; 3], encode: impl Fn(&mut Encoder, &Version) -> Bytes) {
         let (at, range) = (chunk_of(at), self.range);
         self.send_if(|_, e| near(at, chunk(&e.known), range), encode);
     }
@@ -951,6 +1072,7 @@ impl Hub {
         let mut state = State::new(h.game_mode());
         if let Some(saved) = saved {
             (state.inventory, state.vitals) = (saved.inventory, saved.vitals);
+            state.ender = saved.ender;
         }
         let mut new = Entry {
             handle: h,
@@ -1004,6 +1126,19 @@ impl Hub {
 
     fn show_items_to(&mut self, i: usize) {
         let e = &self.entries[i];
+        let sees = |at: [f64; 3]| near(chunk_of(at), chunk(&e.known), self.range);
+        for m in self.mobs.all.iter().filter(|m| m.dying == 0) {
+            if sees(m.known.position()) {
+                let frame = spawn_mob(m, e.version(), &mut self.enc);
+                e.handle.outbox.push(frame);
+            }
+        }
+        for a in &self.arrows.0 {
+            if sees(a.pos) {
+                let frame = spawn_arrow(a, e.version(), &mut self.enc);
+                e.handle.outbox.push(frame);
+            }
+        }
         for item in 0..self.items.len() {
             if near(
                 chunk_of(self.items.known[item]),
@@ -1040,7 +1175,7 @@ impl Hub {
     }
 
     pub fn spawn_item(&mut self, s: ItemStack, pos: [f64; 3], motion: [f32; 3], delay: u8) {
-        if s.is_empty() {
+        if s.is_empty() || !self.features.item_drops {
             return;
         }
         let id = self.players.next_entity_id();
@@ -1048,14 +1183,115 @@ impl Hub {
             self.broadcast(|enc, v| enc.add(|b| pkt::remove_entity(b, v, gone)).finish());
         }
         let (i, items) = (self.items.len() - 1, std::mem::take(&mut self.items));
-        self.show_item(pos, |enc, v| spawn_item(&items, i, v, enc));
+        self.show_near(pos, |enc, v| spawn_item(&items, i, v, enc));
         self.items = items;
+    }
+
+    pub fn new_id(&self) -> i32 {
+        self.players.next_entity_id()
+    }
+
+    /// The view distance.
+    pub fn range(&self) -> i32 {
+        self.range
+    }
+
+    /// Has a chunk's blocks loaded in the background.
+    pub fn load_chunk(&self, at: ChunkPos) {
+        self.players.maker.load(at);
+    }
+
+    /// Has the entities of a chunk read in the background.
+    pub fn read_mobs(&self, at: ChunkPos) {
+        let players = self.players.clone();
+        tokio::task::spawn_blocking(move || {
+            let list = players.world.save().load_mobs(at);
+            players.send(Event::Mobs(at, list));
+        });
+    }
+
+    pub fn add_mob(&mut self, m: Creature) {
+        self.show_near(m.pos, |enc, v| spawn_mob(&m, v, enc));
+        self.mobs.all.push(m);
+    }
+
+    /// Takes a mob away. The last one gets its index.
+    pub fn remove_mob(&mut self, i: usize) {
+        let m = self.mobs.all.swap_remove(i);
+        self.show_near(m.known.position(), |enc, v| {
+            enc.add(|b| pkt::remove_entity(b, v, m.id)).finish()
+        });
+    }
+
+    /// Shows what changed about the look of a mob.
+    pub fn show_mob_data(&mut self, i: usize) {
+        let m = &self.mobs.all[i];
+        let (id, at) = (m.id, m.known.position());
+        let (fire, fuse, sheep) = (m.burning > 0, m.fuse > 0, m.variant);
+        let kind = m.kind;
+        self.show_near(at, |enc, v| {
+            let mut fields = vec![Field::Byte(0, if fire { game::ON_FIRE } else { 0 })];
+            match kind {
+                mob::SHEEP => fields.push(Field::Byte(game::WOOL, sheep)),
+                mob::CREEPER => {
+                    let swell = if fuse { 1 } else { -1 };
+                    fields.push(Field::Int(game::SWELL, swell));
+                }
+                _ => {}
+            }
+            enc.add(|b| game::entity_data(b, v, id, &fields)).finish()
+        });
+    }
+
+    pub fn add_arrow(&mut self, a: Arrow) {
+        self.show_near(a.pos, |enc, v| spawn_arrow(&a, v, enc));
+        if let Some(gone) = self.arrows.add(a) {
+            self.broadcast(|enc, v| enc.add(|b| pkt::remove_entity(b, v, gone)).finish());
+        }
+    }
+
+    pub fn remove_arrow(&mut self, i: usize) {
+        let a = self.arrows.0.swap_remove(i);
+        self.show_near(a.pos, |enc, v| {
+            enc.add(|b| pkt::remove_entity(b, v, a.id)).finish()
+        });
+    }
+
+    /// Clients let arrows fly by themselves; this is where one ended up.
+    pub fn sync_arrow(&mut self, i: usize) {
+        let a = &self.arrows.0[i];
+        let (id, to) = (a.id, Pose::standing_at(a.pos));
+        // So far off that the whole position is sent, and it keeps its direction.
+        let from = Pose {
+            pos: to.pos.map(|c| c + (1 << 20)),
+            ..to
+        };
+        self.show_near(a.pos, |enc, v| {
+            enc.add(|b| game::entity_motion(b, v, id, [0.0; 3]))
+                .add(|b| pkt::move_entity(b, v, id, &from, &to))
+                .finish()
+        });
+    }
+
+    /// Changes how much of an item lies there; nothing takes it away.
+    pub fn set_item(&mut self, i: usize, s: ItemStack) {
+        if s.is_empty() {
+            return self.remove_item(i);
+        }
+        self.items.stack[i] = s;
+        self.resize_item(i);
+    }
+
+    /// Whether a player is close enough for things in a chunk to go on.
+    pub fn near_someone(&self, at: ChunkPos) -> bool {
+        let mut all = self.entries.iter();
+        all.any(|e| near(at, chunk(&e.known), self.range))
     }
 
     fn remove_item(&mut self, i: usize) {
         let (id, at) = (self.items.id[i], self.items.known[i]);
         self.items.remove(i);
-        self.show_item(at, |enc, v| {
+        self.show_near(at, |enc, v| {
             enc.add(|b| pkt::remove_entity(b, v, id)).finish()
         });
     }
@@ -1065,6 +1301,7 @@ impl Hub {
         let Some(i) = self.index_of(h) else {
             return;
         };
+        self.close_window(i);
         let gone = self.entries.swap_remove(i);
         self.world.save().keep_player(h.uuid(), gone.saved());
         let (id, uuid) = (h.entity_id, h.profile.uuid);
@@ -1077,6 +1314,11 @@ impl Hub {
         let name = &gone.handle.profile.name;
         self.say(&json!({"text": format!("{name} left the game"), "color": "yellow"}));
         if self.entries.is_empty() {
+            let chunks: Vec<_> = self.mobs.chunks.keys().copied().collect();
+            self.store_mobs(&chunks, true);
+            self.mobs = Mobs::default();
+            self.arrows = Arrows::default();
+            self.lights = Vec::new();
             // Back to the footprint of a server nobody has joined yet.
             self.entries = Vec::new();
             self.order = Vec::new();
@@ -1113,6 +1355,30 @@ impl Hub {
         if self.items.len() > 0 {
             self.tick_items();
         }
+        if self.features.containers {
+            self.tick_machines();
+        }
+        if !self.arrows.0.is_empty() {
+            self.tick_arrows();
+        }
+        if self.features.mobs() {
+            if self.ticks % KEEP_TICKS == 1 {
+                self.load_mobs();
+            }
+            self.tick_mobs();
+            if self.ticks.is_multiple_of(MOB_TICKS) {
+                self.track_mobs();
+            }
+        }
+        if self.features.day_night {
+            self.time += 1;
+            if self.ticks.is_multiple_of(TIME_TICKS) {
+                (0..self.entries.len()).for_each(|i| self.send_time(i));
+            }
+        }
+        if self.features.containers || self.features.crafting {
+            self.tick_windows();
+        }
         if self.ticks.is_multiple_of(TRACK_TICKS) {
             self.track();
         }
@@ -1135,7 +1401,17 @@ impl Hub {
             (pos, REACH)
         });
         let items = self.items.moving().map(|pos| (pos, 1.0));
-        let chunks = players.chain(items).flat_map(|(pos, reach)| {
+        let machines = self
+            .machines
+            .iter()
+            .filter(|p| self.near_someone(p.chunk()));
+        let machines = machines.map(|p| ([p.x, p.y, p.z].map(f64::from), 1.0));
+        let alive = self.mobs.all.iter().filter(|m| self.is_active(m));
+        let alive = alive.map(|m| (m.pos, 3.0));
+        let arrows = self.arrows.0.iter().filter(|a| !a.stuck);
+        let arrows = arrows.map(|a| (a.pos, 4.0));
+        let all = players.chain(items).chain(machines);
+        let chunks = all.chain(alive).chain(arrows).flat_map(|(pos, reach)| {
             let corner = move |x: f64, z: f64| chunk_of([pos[0] + x, pos[1], pos[2] + z]);
             [
                 corner(-reach, -reach),
@@ -1146,6 +1422,97 @@ impl Hub {
         });
         for missing in self.world.keep(chunks.collect()) {
             self.players.maker.load(missing);
+        }
+    }
+
+    /// Whether a mob is close enough to a player to move.
+    fn is_active(&self, m: &Creature) -> bool {
+        const RANGE: f64 = 6.5 * 16.0;
+        self.entries.iter().any(|e| {
+            let p = e.known.position();
+            (p[0] - m.pos[0]).hypot(p[2] - m.pos[2]) < RANGE
+        })
+    }
+
+    pub fn send_time(&mut self, i: usize) {
+        let e = &self.entries[i];
+        let (v, time, game) = (e.version(), self.time, self.ticks as i64);
+        let rate = if self.features.day_night { 1.0 } else { 0.0 };
+        let frame = self.enc.add(|b| game::time(b, v, game, time, rate));
+        e.handle.outbox.push(frame.finish());
+    }
+
+    /// Sends where mobs are now: those of a chunk together, encoded once.
+    fn track_mobs(&mut self) {
+        let mut moved: Vec<(ChunkPos, usize, Pose)> = Vec::new();
+        for (i, m) in self.mobs.all.iter().enumerate() {
+            let now = m.pose();
+            if now == m.known || m.dying > 0 {
+                continue;
+            }
+            let (from, to) = (chunk(&m.known), chunk(&now));
+            if from == to {
+                moved.push((to, i, now));
+                continue;
+            }
+            let (id, was) = (m.id, m.known);
+            let shown = Creature::new(id, m.kind, m.pos);
+            let shown = Creature {
+                known: now,
+                variant: m.variant,
+                age: m.age,
+                burning: m.burning,
+                fuse: m.fuse,
+                motion: m.motion,
+                ..shown
+            };
+            let (mut go, mut come, mut leave) =
+                (Shared::default(), Shared::default(), Shared::default());
+            for e in &self.entries {
+                let at = chunk(&e.known);
+                let (before, after) = (near(from, at, self.range), near(to, at, self.range));
+                let (v, enc) = (e.version(), &mut self.enc);
+                let frame = match (before, after) {
+                    (true, true) => go.get(v, || {
+                        enc.add(|b| pkt::move_entity(b, v, id, &was, &now))
+                            .add(|b| pkt::rotate_head(b, v, id, now.yaw))
+                            .finish()
+                    }),
+                    (false, true) => come.get(v, || spawn_mob(&shown, v, enc)),
+                    (true, false) => {
+                        leave.get(v, || enc.add(|b| pkt::remove_entity(b, v, id)).finish())
+                    }
+                    _ => continue,
+                };
+                e.handle.outbox.push(frame);
+            }
+        }
+        moved.sort_unstable_by_key(|m| m.0);
+        for group in moved.chunk_by(|a, b| a.0 == b.0) {
+            let mut moves = Shared::default();
+            for e in &self.entries {
+                if !near(group[0].0, chunk(&e.known), self.range) {
+                    continue;
+                }
+                let v = e.version();
+                let frame = moves.get(v, || {
+                    for (_, i, now) in group {
+                        let m = &self.mobs.all[*i];
+                        self.enc
+                            .add(|b| pkt::move_entity(b, v, m.id, &m.known, now));
+                        if m.known.yaw != now.yaw {
+                            self.enc.add(|b| pkt::rotate_head(b, v, m.id, now.yaw));
+                        }
+                    }
+                    self.enc.finish()
+                });
+                e.handle.outbox.push(frame);
+            }
+        }
+        for m in &mut self.mobs.all {
+            if m.dying == 0 {
+                m.known = m.pose();
+            }
         }
     }
 
@@ -1174,7 +1541,7 @@ impl Hub {
 
     fn resize_item(&mut self, i: usize) {
         let (id, s, at) = (self.items.id[i], self.items.stack[i], self.items.known[i]);
-        self.show_item(at, |enc, v| {
+        self.show_near(at, |enc, v| {
             enc.add(|b| game::item_data(b, v, id, s)).finish()
         });
     }
@@ -1248,7 +1615,7 @@ impl Hub {
                     continue;
                 }
                 let (id, by) = (self.items.id[item], self.entries[*i].handle.entity_id);
-                self.show_item(self.items.known[item], |enc, v| {
+                self.show_near(self.items.known[item], |enc, v| {
                     enc.add(|b| game::take_item(b, v, id, by, taken)).finish()
                 });
                 self.sync(*i);
@@ -1304,6 +1671,33 @@ impl Hub {
             let (from, to) = (chunk(&a.known), chunk(&a.next));
             if from == to {
                 continue;
+            }
+            for m in self.mobs.all.iter().filter(|m| m.dying == 0) {
+                let at = chunk(&m.known);
+                let (before, after) = (self.in_range(from, at), self.in_range(to, at));
+                if before != after {
+                    let v = a.version();
+                    let frame = if after {
+                        spawn_mob(m, v, &mut self.enc)
+                    } else {
+                        self.enc.add(|b| pkt::remove_entity(b, v, m.id)).finish()
+                    };
+                    a.handle.outbox.push(frame);
+                }
+            }
+            for arrow in &self.arrows.0 {
+                let at = chunk_of(arrow.pos);
+                let (before, after) = (self.in_range(from, at), self.in_range(to, at));
+                if before != after {
+                    let v = a.version();
+                    let frame = if after {
+                        spawn_arrow(arrow, v, &mut self.enc)
+                    } else {
+                        let id = arrow.id;
+                        self.enc.add(|b| pkt::remove_entity(b, v, id)).finish()
+                    };
+                    a.handle.outbox.push(frame);
+                }
             }
             for item in 0..self.items.len() {
                 let at = chunk_of(self.items.known[item]);

@@ -19,8 +19,10 @@ The idea is simple: a Minecraft server should not need gigabytes of memory to si
 
 - Your server shows up in the multiplayer list, with a colorful message and an icon.
 - Players log in with their real Minecraft account, over an encrypted connection.
-- They join the [same world](./world) that Minecraft 26.3 makes from your seed, except for structures such as villages, or a flat one.
-- They can break and place blocks, collect and carry items, eat, get hurt and come back to life.
+- They join the [same world](./world) that Minecraft 26.3 makes from your seed, with villages and most other [structures](./structures), or a flat one.
+- They can break and place blocks, craft, smelt, fill chests, eat, fight monsters and each other, breed animals, and come back to life.
+- You can [import a world](./import) of the official game.
+- Every part can be [switched off](./features), so a lobby does not pay for what it does not need.
 - They see each other and what everyone builds, and all of it is [saved](./world#saving).
 - They can [chat](./chat), and the player list shows who is online.
 - The server tells you when a new version is out, and can update itself.
@@ -29,9 +31,9 @@ The idea is simple: a Minecraft server should not need gigabytes of memory to si
 
 Kilocore is young, and it is better you hear this now than after inviting your friends:
 
-- **No structures.** There are no villages, temples or mineshafts yet, and only the overworld.
-- **It is not full survival.** There is no crafting, no chests or furnaces that open, no mobs and no fighting.
-- **The world stands still.** Water does not flow, sand does not fall, crops do not grow, redstone does nothing and it is always day.
+- **Only the overworld,** and some [structures](./structures#which-ones) are not there yet, such as mineshafts and strongholds.
+- **It is not full survival.** There is no experience, enchanting, brewing or trading, and you cannot sleep.
+- **Much of the world stands still.** Water does not flow, sand does not fall, crops do not grow and redstone does nothing.
 - There are no plugins, and no bans or whitelist. Administrators have `/gamemode` and a small [console](./console).
 
 The [milestones](./milestones) show what comes next.
@@ -40,7 +42,7 @@ The [milestones](./milestones) show what comes next.
 
 **Try it now** if you are curious, want to help, or like seeing how little a server can use.
 
-**Wait a little** if you want to play survival with friends. Use the official server or [Paper](https://papermc.io/) today and come back later. The [comparison on our home page](https://kilomc.org/) shows how the options differ.
+**Wait a little** if you want to play survival to the end with friends. Use the official server or [Paper](https://papermc.io/) today and come back later. The [comparison on our home page](https://kilomc.org/) shows how the options differ.
 
 ## Which Minecraft versions work?
 

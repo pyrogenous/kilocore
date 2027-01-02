@@ -81,6 +81,44 @@ operators = []
 keep_alive_interval_ms = 10000
 keep_alive_timeout_ms = 30000
 
+[features]
+# What the server does. "vanilla" switches everything on that Kilocore can do, "lobby"
+# everything off but chat. What is off loads nothing and costs no memory.
+preset = "vanilla"
+# Single switches go over the preset: take away the # and choose true or false.
+# Breaking and placing blocks, doors and other things that react to a click.
+# building = true
+# Items on the ground: from broken blocks, mobs, and what players throw.
+# item_drops = true
+# Getting hungry, eating, and healing on a full stomach. Without it, health
+# comes back slowly by itself.
+# hunger = true
+# Damage from falling, drowning, lava, fire and cactuses.
+# damage = true
+# Players can hurt each other.
+# pvp = true
+# Crafting, in the inventory and at tables, and smithing tables.
+# crafting = true
+# Chests, barrels, hoppers, furnaces and everything else that holds items.
+# containers = true
+# Animals and villagers.
+# animals = true
+# Zombies, skeletons, creepers and the like, and damage from them.
+# monsters = true
+# The sun moves. Without it, it is always noon.
+# day_night = true
+# Villages, temples, shipwrecks and so on, in new land. They are read from the
+# game's own file: see docs/guide/structures.md.
+# structures = true
+# Caves and ravines, in new land.
+# caves = true
+# Ores and other stone in the ground, in new land.
+# ores = true
+# Trees, flowers and grass, in new land.
+# plants = true
+# Chat messages between players. Commands always work.
+# chat = true
+
 [update]
 # Look for a newer release on GitHub at startup and then every check_interval_hours
 # (0 = only at startup). A new version is announced in the log; nothing is installed
@@ -99,6 +137,8 @@ pub struct Config {
     pub login: Login,
     #[serde(default)]
     pub world: World,
+    #[serde(default)]
+    pub features: Features,
     #[serde(default)]
     pub update: Update,
 }
@@ -212,6 +252,9 @@ pub struct World {
     pub game_mode: GameMode,
     pub keep_alive_interval_ms: u64,
     pub keep_alive_timeout_ms: u64,
+    /// From the section of its own.
+    #[serde(skip)]
+    pub features: Features,
 }
 
 impl Default for World {
@@ -226,6 +269,7 @@ impl Default for World {
             game_mode: GameMode::Creative,
             keep_alive_interval_ms: 10_000,
             keep_alive_timeout_ms: 30_000,
+            features: Features::default(),
         }
     }
 }
@@ -234,6 +278,157 @@ impl World {
     /// The view distance clamped to what the client accepts.
     pub fn view_distance(&self) -> i32 {
         self.view_distance.clamp(2, 32) as i32
+    }
+}
+
+/// Which parts of the game are on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(from = "RawFeatures")]
+pub struct Features {
+    /// Breaking and placing blocks, doors and other things that react to a click.
+    pub building: bool,
+    /// Items on the ground: from broken blocks, mobs, and what players throw.
+    pub item_drops: bool,
+    /// Getting hungry, eating, and healing on a full stomach. Without it, health comes back slowly by itself.
+    pub hunger: bool,
+    /// Damage from falling, drowning, lava, fire and cactuses.
+    pub damage: bool,
+    /// Players can hurt each other.
+    pub pvp: bool,
+    /// Crafting, in the inventory and at tables, and smithing tables.
+    pub crafting: bool,
+    /// Chests, barrels, hoppers, furnaces and everything else that holds items.
+    pub containers: bool,
+    /// Animals and villagers.
+    pub animals: bool,
+    /// Zombies, skeletons, creepers and the like, and damage from them.
+    pub monsters: bool,
+    /// The sun moves. Without it, it is always noon.
+    pub day_night: bool,
+    /// Villages, temples, shipwrecks and so on, in new land. They are read from the game's own file: see docs/guide/structures.md.
+    pub structures: bool,
+    /// Caves and ravines, in new land.
+    pub caves: bool,
+    /// Ores and other stone in the ground, in new land.
+    pub ores: bool,
+    /// Trees, flowers and grass, in new land.
+    pub plants: bool,
+    /// Chat messages between players. Commands always work.
+    pub chat: bool,
+}
+
+impl Features {
+    pub const VANILLA: Self = Self {
+        building: true,
+        item_drops: true,
+        hunger: true,
+        damage: true,
+        pvp: true,
+        crafting: true,
+        containers: true,
+        animals: true,
+        monsters: true,
+        day_night: true,
+        structures: true,
+        caves: true,
+        ores: true,
+        plants: true,
+        chat: true,
+    };
+
+    pub const LOBBY: Self = Self {
+        building: false,
+        item_drops: false,
+        hunger: false,
+        damage: false,
+        pvp: false,
+        crafting: false,
+        containers: false,
+        animals: false,
+        monsters: false,
+        day_night: false,
+        structures: false,
+        caves: false,
+        ores: false,
+        plants: false,
+        chat: true,
+    };
+
+    /// Everything that only happens when a player does something: no land of its own,
+    /// no mobs, no sun.
+    #[cfg(test)]
+    pub const QUIET: Self = Self {
+        animals: false,
+        monsters: false,
+        day_night: false,
+        structures: false,
+        ..Self::VANILLA
+    };
+
+    pub fn mobs(self) -> bool {
+        self.animals || self.monsters
+    }
+}
+
+impl Default for Features {
+    fn default() -> Self {
+        Self::VANILLA
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+enum Preset {
+    #[default]
+    Vanilla,
+    Lobby,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFeatures {
+    #[serde(default)]
+    preset: Preset,
+    building: Option<bool>,
+    item_drops: Option<bool>,
+    hunger: Option<bool>,
+    damage: Option<bool>,
+    pvp: Option<bool>,
+    crafting: Option<bool>,
+    containers: Option<bool>,
+    animals: Option<bool>,
+    monsters: Option<bool>,
+    day_night: Option<bool>,
+    structures: Option<bool>,
+    caves: Option<bool>,
+    ores: Option<bool>,
+    plants: Option<bool>,
+    chat: Option<bool>,
+}
+
+impl From<RawFeatures> for Features {
+    fn from(f: RawFeatures) -> Self {
+        let base = match f.preset {
+            Preset::Vanilla => Self::VANILLA,
+            Preset::Lobby => Self::LOBBY,
+        };
+        Self {
+            building: f.building.unwrap_or(base.building),
+            item_drops: f.item_drops.unwrap_or(base.item_drops),
+            hunger: f.hunger.unwrap_or(base.hunger),
+            damage: f.damage.unwrap_or(base.damage),
+            pvp: f.pvp.unwrap_or(base.pvp),
+            crafting: f.crafting.unwrap_or(base.crafting),
+            containers: f.containers.unwrap_or(base.containers),
+            animals: f.animals.unwrap_or(base.animals),
+            monsters: f.monsters.unwrap_or(base.monsters),
+            day_night: f.day_night.unwrap_or(base.day_night),
+            structures: f.structures.unwrap_or(base.structures),
+            caves: f.caves.unwrap_or(base.caves),
+            ores: f.ores.unwrap_or(base.ores),
+            plants: f.plants.unwrap_or(base.plants),
+            chat: f.chat.unwrap_or(base.chat),
+        }
     }
 }
 
@@ -287,6 +482,7 @@ impl Config {
         let base = path.parent().unwrap_or(Path::new("."));
         cfg.status.icon = cfg.status.icon.map(|icon| base.join(icon));
         cfg.world.folder = base.join(&cfg.world.folder);
+        cfg.world.features = cfg.features;
         Ok(cfg)
     }
 }
@@ -349,6 +545,31 @@ mod tests {
         let alias: Login =
             toml::from_str("online-mode = false\ndisconnect_message = \"x\"").unwrap();
         assert!(!alias.online_mode);
+    }
+
+    #[test]
+    fn features_start_from_a_preset() {
+        let read = |s: &str| toml::from_str::<Features>(s);
+        assert_eq!(read("").unwrap(), Features::VANILLA);
+        assert_eq!(read("preset = \"lobby\"").unwrap(), Features::LOBBY);
+        let some = read("preset = \"lobby\"\npvp = true\nchat = false").unwrap();
+        let wanted = Features {
+            pvp: true,
+            chat: false,
+            ..Features::LOBBY
+        };
+        assert_eq!(some, wanted);
+        assert!(!read("crafting = false").unwrap().crafting);
+        assert!(read("flying_pigs = true").is_err());
+        // Every switch is in the default file, and works there.
+        let switches = "building item_drops hunger damage pvp crafting containers animals monsters day_night structures caves ores plants chat";
+        for name in switches.split(' ') {
+            let on = format!("# {name} = true");
+            assert_eq!(DEFAULT_CONFIG.matches(&on).count(), 1, "{name}");
+            let off = DEFAULT_CONFIG.replace(&on, &format!("{name} = false"));
+            let cfg: Config = toml::from_str(&off).unwrap();
+            assert_ne!(cfg.features, Features::VANILLA, "{name}");
+        }
     }
 
     #[test]

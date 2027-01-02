@@ -3,6 +3,7 @@
 use super::blocks::{Facts, Pos, Side, truth, up, water_source};
 use super::noise::Noise;
 use super::random::{Random, Xoroshiro};
+use super::structures::Extras;
 use crate::data::{BlockState, Prop, Value, block};
 use crate::world::{Biome, HEIGHT, MIN_Y};
 use std::sync::Arc;
@@ -22,6 +23,8 @@ pub struct Ground {
     pub floor: [i32; 256],
     /// By z, x and y, in cells of four blocks.
     pub biomes: Vec<Biome>,
+    /// What structures put into it besides blocks.
+    pub extras: Extras,
 }
 
 impl Ground {
@@ -47,6 +50,7 @@ impl Ground {
             heights,
             floor,
             biomes,
+            extras: Extras::default(),
         }
     }
 

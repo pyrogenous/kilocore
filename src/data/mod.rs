@@ -4,12 +4,19 @@
 //! translates them for older clients. The tables in `tables.rs` come from `kilotools
 //! datagen` and are read in place: nothing is parsed or allocated at run time.
 //!
-//! Recipes, entities and block entities get their own generated tables next to this one
-//! when the systems that use them arrive.
+//! Recipes, mobs and block entities are in `rules.rs`, generated the same way; [`game`]
+//! reads them.
 
+pub mod game;
 mod names;
 #[rustfmt::skip]
+mod rules;
+#[rustfmt::skip]
 mod tables;
+
+pub use game::{Category, Cooking, Mob};
+use game::{Cook, Craft, Gear, MobDrop, MobInfo, Spawn, craft};
+pub use rules::mob;
 
 use tables::{
     BLOCK_SETS, BLOCKS, DROP_LISTS, DROP_RUNS, DROPS, ITEMS, PROPS, SHAPES, STATE_RUNS, STATES,

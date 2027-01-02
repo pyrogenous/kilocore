@@ -34,7 +34,9 @@ We compared 163 chunks from all over three worlds with those of the official gam
 - **Where two chunks meet, small things can differ,** such as a tree that got no space because of another one. The official game makes neighboring chunks in the order players get near them, so there too the same seed gives small differences from one time to the next. We found about as many between two runs of the official game as between the game and Kilocore.
 - **Players start at the same place,** in all seven worlds we tried. It can be a few blocks higher or lower when a tree stands there in only one of the two.
 
-**What is missing:** villages, temples, mineshafts, strongholds and all other structures, and also fossils and desert wells. There is only the overworld. Players on 26.1 and 26.2 see the world of 26.3; blocks their version does not know look like similar ones.
+[Villages, shipwrecks, trial chambers and other structures](./structures) stand where the same seed puts them in the game.
+
+**What is missing:** mineshafts, strongholds, temples and a few more [structures](./structures#which-ones), and also fossils and desert wells. There is only the overworld. Players on 26.1 and 26.2 see the world of 26.3; blocks their version does not know look like similar ones.
 
 ## Saving
 
@@ -46,7 +48,7 @@ folder = "world"
 save_interval_minutes = 5
 ```
 
-Saved are the blocks, items on the ground, operators, and every player with their place, items, health, hunger and game mode. If the computer loses power, what happened since the last time is lost, but the world stays intact.
+Saved are the blocks, what is in chests and furnaces, animals and other mobs, items on the ground, the time of day, operators, and every player with their place, items, ender chest, health, hunger and game mode. If the computer loses power, what happened since the last time is lost, but the world stays intact.
 
 To save space, the folder only has the chunks that someone changed. The rest is made again from the seed.
 
@@ -54,11 +56,11 @@ To save space, the folder only has the chunks that someone changed. The rest is 
 
 The folder has the format of Minecraft 26.3, in both directions:
 
-- **To Kilocore:** copy the world into the folder before you start the server. It must be a normal or superflat world that was last opened in 26.3. Open an older one there first.
-- **From Kilocore:** the folder opens in the game like any other world. The game adds structures in places that were never saved.
+- **To Kilocore:** run `kilocore import` with the folder of a world from 1.18 or newer. See [Import a world](./import).
+- **From Kilocore:** the folder opens in the game like any other world.
 
 ::: warning Keep a copy
-Kilocore does not know everything that the game does. Chests keep their contents in the file as long as nobody breaks them, but enchantments, names and other details of the items players carry are lost when the server saves them. Mobs stay in the file and are not shown.
+Kilocore is young. What it does not know, it leaves in the file as it is, but we cannot promise that nothing is ever lost. Keep a copy of a world you care about.
 :::
 
 Only one server can use a world at a time. A second one says so and stops.
@@ -71,7 +73,7 @@ Only one server can use a world at a time. A second one says so and stops.
 
 ![A block of dirt in the hand, next to a freshly dug hole](/images/digging.webp)
 
-Everyone who is near sees it at once. Some things do not move yet: water and lava do not flow, sand does not fall, crops do not grow and redstone does nothing. Chests, furnaces and crafting tables can be placed, but not opened.
+Everyone who is near sees it at once. Some things do not move yet: water and lava do not flow, sand does not fall, crops do not grow and redstone does nothing. Hoppers pass items on, but redstone does not stop them.
 
 ## Survival
 
@@ -79,7 +81,14 @@ Everyone who is near sees it at once. Some things do not move yet: water and lav
 - Falling, drowning, lava, cactus and the void can kill you. You drop what you carried and come back at the spawn point.
 - You can pick up, throw, sort and wear items, and eat. What someone holds or wears is seen by the others.
 
-Still missing: crafting, mobs, fighting, experience, effects, armor that protects, and day and night. An item keeps its damage but no enchantment, name or other detail.
+- You craft in the inventory and at crafting tables, and upgrade at smithing tables. Chests, barrels, shulker boxes, ender chests, hoppers, furnaces, smokers and blast furnaces work and hold on to what is inside.
+- Swords, axes, bows, shields and armor work, with the damage, pauses and knockback of the game, against mobs and other players. Enchantments count.
+- Animals live in new land and can be fed and bred. Monsters come out in the dark and look for you, and creepers blow up what is near. Every mob drops what it drops in the game.
+- The sun rises and sets.
+
+Still missing: experience, enchanting, brewing, anvils and stonecutters, potions and other effects, sleeping, trading, taming and riding, crossbows and tridents, and writing on signs.
+
+All of this can be switched off, one by one: see [Features](./features).
 
 ## Game mode
 

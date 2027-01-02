@@ -98,6 +98,19 @@ pub struct Ids {
     pub swing: i32,
     /// `punch` in 26.3, `swing` before.
     pub sb_swing: i32,
+    pub open_screen: i32,
+    pub container_close: i32,
+    pub container_set_data: i32,
+    pub block_event: i32,
+    pub block_entity_data: i32,
+    pub hurt_animation: i32,
+    pub set_time: i32,
+    pub explode: i32,
+    pub update_recipes: i32,
+    pub sound: i32,
+    pub sb_container_button_click: i32,
+    pub sb_attack: i32,
+    pub sb_interact: i32,
 }
 
 #[derive(Debug)]
@@ -132,6 +145,9 @@ pub struct Data {
     pub items: &'static [(u16, u16)],
     /// Back from this version's items: `(first here, count, first)`.
     pub items_back: &'static [(u16, u16, u16)],
+    /// The same as `items` for entity types and block entity types.
+    pub entities: &'static [(u16, u16)],
+    pub block_entities: &'static [(u16, u16)],
     pub registries: &'static [Registry],
 }
 
@@ -151,6 +167,14 @@ impl Data {
     /// This version's ID of an item.
     pub fn item(&self, id: u16) -> i32 {
         translate(self.items, id)
+    }
+
+    pub fn entity(&self, id: u16) -> i32 {
+        translate(self.entities, id)
+    }
+
+    pub fn block_entity(&self, id: u16) -> i32 {
+        translate(self.block_entities, id)
     }
 
     /// The server's ID of an item a client of this version sent. The result is only
@@ -190,6 +214,16 @@ pub struct Layout {
     /// 26.3: Player Action has "change destroy direction" as action 1, moving the
     /// others up, and a swing carries its animation instead of an action number.
     pub new_actions: bool,
+    /// 26.1: beds have a block entity, of this type, without which nobody sees them.
+    pub bed_entity: Option<i32>,
+    /// The component type of the enchantments in a book.
+    pub stored_enchantments: i32,
+    /// Number of the large explosion in the particle registry.
+    pub explosion_particle: i32,
+    /// Explosions say whether they can be heard.
+    pub explosion_sound_flag: bool,
+    /// Which field of its data has the size of a slime.
+    pub slime_size: u8,
 }
 
 #[derive(Debug)]
@@ -220,6 +254,11 @@ static VERSIONS: [Version; COUNT] = [
             login_has_online_mode: false,
             entity_path: false,
             new_actions: false,
+            bed_entity: Some(25),
+            stored_enchantments: 42,
+            explosion_particle: 22,
+            explosion_sound_flag: false,
+            slime_size: 16,
         },
     },
     Version {
@@ -232,6 +271,11 @@ static VERSIONS: [Version; COUNT] = [
             login_has_online_mode: true,
             entity_path: false,
             new_actions: false,
+            bed_entity: None,
+            stored_enchantments: 42,
+            explosion_particle: 29,
+            explosion_sound_flag: false,
+            slime_size: 18,
         },
     },
     Version {
@@ -244,6 +288,11 @@ static VERSIONS: [Version; COUNT] = [
             login_has_online_mode: true,
             entity_path: true,
             new_actions: true,
+            bed_entity: None,
+            stored_enchantments: 45,
+            explosion_particle: 29,
+            explosion_sound_flag: true,
+            slime_size: 18,
         },
     },
 ];

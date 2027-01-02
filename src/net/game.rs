@@ -3,14 +3,20 @@
 //! compares them with bytes written by each client's own codecs.
 
 use super::buf::{Body, Reader};
-use super::play::{GameMode, JoinGame, MoveError, spawn_info};
+use super::play::{GameMode, JoinGame, MoveError, Pose, spawn_info};
 use super::versions::Version;
-use crate::data::{BlockState, ItemId};
-use crate::inventory::{Claim, Click, ClickKind, ItemStack};
+use crate::data::{BlockState, Cooking, ItemId, game as data};
+use crate::extras;
+use crate::inventory::{Claim, Click, ClickKind, ItemStack, Menu};
+use crate::save::nbt::Compound;
 use crate::world::{BlockPos, Face};
 
 /// Component type ids, the same in all versions.
 const COMPONENT_DAMAGE: i32 = 3;
+const COMPONENT_CUSTOM_NAME: i32 = 6;
+const COMPONENT_ENCHANTMENTS: i32 = 13;
+/// The volume slider a sound belongs to.
+const SOUND_BLOCKS: i32 = 4;
 /// Most components a stack from a client may list.
 const MAX_COMPONENTS: i32 = 256;
 /// Most slots a click may claim to have changed (vanilla's limit).
@@ -22,6 +28,8 @@ pub const EVENT_GAME_MODE: u8 = 3;
 pub const LEVEL_BLOCK_BREAK: i32 = 2001;
 /// Entity events.
 pub const ENTITY_DEATH: u8 = 3;
+/// Animals in love.
+pub const ENTITY_HEARTS: u8 = 18;
 pub const ENTITY_FINISH_EATING: u8 = 9;
 /// Not an operator; a client shows operator functions from the next number on.
 pub const ENTITY_OPERATOR_0: u8 = 24;
@@ -61,6 +69,13 @@ pub enum Action {
     Sprint(bool),
     SetMode(GameMode),
     Respawn,
+    /// Hits an entity.
+    Attack(i32),
+    /// Right click on an entity.
+    Interact {
+        id: i32,
+        off: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,29 +304,89 @@ pub fn decode(v: &Version, id: i32, r: &mut Reader<'_>) -> Result<Option<Action>
             0 => Action::Respawn,
             _ => return Ok(None), // statistics
         }
+    } else if id == ids.sb_attack {
+        Action::Attack(r.varint()?)
+    } else if id == ids.sb_interact {
+        let (id, off) = (r.varint()?, hand(r)?);
+        skip_velocity(r)?; // where on it
+        r.u8()?; // sneaking, which is known already
+        Action::Interact { id, off }
     } else {
         return Ok(None);
     }))
+}
+
+/// Skips a vector as [`velocity`] writes it.
+fn skip_velocity(r: &mut Reader<'_>) -> Result<(), MoveError> {
+    let first = r.u8()?;
+    if first != 0 {
+        r.bytes(5)?;
+        if first & 4 != 0 {
+            r.varint()?;
+        }
+    }
+    Ok(())
 }
 
 /// Item stack: VarInt count, and if it is not 0 VarInt item, VarInt components added,
 /// VarInt components removed, the added ones as VarInt type and value.
 pub fn stack(b: &mut Body, v: &Version, s: ItemStack) {
     b.varint(s.count as i32);
-    if s.count > 0 {
-        b.varint(v.data.item(s.item.0))
-            .varint((s.damage > 0) as i32)
-            .varint(0);
-        if s.damage > 0 {
-            b.varint(COMPONENT_DAMAGE).varint(s.damage as i32);
-        }
+    if s.count == 0 {
+        return;
     }
+    b.varint(v.data.item(s.item.0));
+    let (mut more, mut n) = (Body::default(), 0);
+    if s.extra > 0
+        && let Some(c) = extras::get(s.extra)
+    {
+        n = rare_components(&mut more, v, &c);
+    }
+    b.varint((s.damage > 0) as i32 + n).varint(0);
+    if s.damage > 0 {
+        b.varint(COMPONENT_DAMAGE).varint(s.damage as i32);
+    }
+    b.bytes(more.as_bytes());
 }
 
-/// Every slot of the player's inventory, and what the mouse pointer holds.
-pub fn inventory(b: &mut Body, v: &Version, slots: &[ItemStack], carried: ItemStack) {
+/// Those of an item's components that players see: its enchantments and its name.
+/// Returns how many there are.
+fn rare_components(b: &mut Body, v: &Version, c: &Compound) -> i32 {
+    let mut n = 0;
+    let known = v.data.registry("minecraft:enchantment");
+    for (stored, kind) in [
+        (false, COMPONENT_ENCHANTMENTS),
+        (true, v.layout.stored_enchantments),
+    ] {
+        let all: Vec<(i32, i32)> = extras::enchantments(c, stored)
+            .into_iter()
+            .filter_map(|(name, level)| Some((known?.index_of(name)?, level)))
+            .collect();
+        if !all.is_empty() {
+            b.varint(kind).varint(all.len() as i32);
+            for (id, level) in all {
+                b.varint(id).varint(level);
+            }
+            n += 1;
+        }
+    }
+    if let Some(name) = extras::custom_name(c) {
+        b.varint(COMPONENT_CUSTOM_NAME).bytes(&name.to_network());
+        n += 1;
+    }
+    n
+}
+
+/// Every slot of a window, and what the mouse pointer holds. 0 is the player's own.
+pub fn window_items(
+    b: &mut Body,
+    v: &Version,
+    window: u8,
+    slots: &[ItemStack],
+    carried: ItemStack,
+) {
     b.start(v.data.ids.container_set_content)
-        .varint(0) // window
+        .varint(window as i32)
         .varint(0) // state id
         .varint(slots.len() as i32);
     for s in slots {
@@ -320,12 +395,78 @@ pub fn inventory(b: &mut Body, v: &Version, slots: &[ItemStack], carried: ItemSt
     stack(b, v, carried);
 }
 
-pub fn set_slot(b: &mut Body, v: &Version, slot: usize, s: ItemStack) {
+pub fn set_slot(b: &mut Body, v: &Version, window: u8, slot: usize, s: ItemStack) {
     b.start(v.data.ids.container_set_slot)
-        .varint(0)
+        .varint(window as i32)
         .varint(0)
         .bytes(&(slot as i16).to_be_bytes());
     stack(b, v, s);
+}
+
+/// Opens a window; `title` is a text component in network NBT.
+pub fn open_window(b: &mut Body, v: &Version, window: u8, menu: Menu, title: &[u8]) {
+    b.start(v.data.ids.open_screen)
+        .varint(window as i32)
+        .varint(menu.kind())
+        .bytes(title);
+}
+
+pub fn close_window(b: &mut Body, v: &Version, window: u8) {
+    b.start(v.data.ids.container_close).varint(window as i32);
+}
+
+/// A number of a window, such as how far a furnace is.
+pub fn window_data(b: &mut Body, v: &Version, window: u8, key: i16, value: i16) {
+    b.start(v.data.ids.container_set_data)
+        .varint(window as i32)
+        .bytes(&key.to_be_bytes())
+        .bytes(&value.to_be_bytes());
+}
+
+/// Something a block does without changing its state, such as opening its lid. Clients
+/// look up the block themselves, so the number here only has to exist.
+pub fn block_event(b: &mut Body, v: &Version, pos: BlockPos, kind: u8, value: u8) {
+    b.start(v.data.ids.block_event)
+        .i64(block_pos(pos))
+        .u8(kind)
+        .u8(value)
+        .varint(1);
+}
+
+/// A sound by its name, so that no numbers of sounds are needed.
+pub fn sound(b: &mut Body, v: &Version, name: &str, at: [f64; 3], volume: f32, pitch: f32) {
+    b.start(v.data.ids.sound)
+        .varint(0)
+        .string(name)
+        .bool(false) // heard as far as usual
+        .varint(SOUND_BLOCKS);
+    for c in at {
+        b.i32((c * 8.0) as i32);
+    }
+    b.f32(volume).f32(pitch).i64(0);
+}
+
+/// Which items go into furnaces and smithing tables, so that clients let players put
+/// them there.
+pub fn recipe_items(b: &mut Body, v: &Version) {
+    let sets = [
+        ("smithing_template", data::smithing_part(0)),
+        ("smithing_base", data::smithing_part(1)),
+        ("smithing_addition", data::smithing_part(2)),
+        ("furnace_input", data::cookable(Cooking::Smelting)),
+        ("blast_furnace_input", data::cookable(Cooking::Blasting)),
+        ("smoker_input", data::cookable(Cooking::Smoking)),
+        ("campfire_input", data::cookable(Cooking::Campfire)),
+    ];
+    b.start(v.data.ids.update_recipes).varint(sets.len() as i32);
+    for (name, items) in sets {
+        b.string(&format!("minecraft:{name}"))
+            .varint(items.len() as i32);
+        for i in items {
+            b.varint(v.data.item(i.0));
+        }
+    }
+    b.varint(0); // recipes of stonecutters
 }
 
 pub fn select_slot(b: &mut Body, v: &Version, index: u8) {
@@ -387,14 +528,15 @@ pub fn health(b: &mut Body, v: &Version, health: f32, food: u8, saturation: f32)
         .f32(saturation);
 }
 
-/// Red flash and sound of an entity that was hurt. `kind` is an index into the
-/// `minecraft:damage_type` registry.
-pub fn damage(b: &mut Body, v: &Version, id: i32, kind: i32) {
+/// Red flash and sound of an entity that was hurt, and who did it. `kind` is an index
+/// into the `minecraft:damage_type` registry.
+pub fn damage(b: &mut Body, v: &Version, id: i32, kind: i32, by: Option<i32>) {
+    let by = by.map_or(0, |id| id + 1);
     b.start(v.data.ids.damage_event)
         .varint(id)
         .varint(kind)
-        .varint(0) // no attacker
-        .varint(0) // nor anything that hit
+        .varint(by) // the attacker
+        .varint(by) // what hit: the same
         .bool(false); // no position
 }
 
@@ -467,6 +609,92 @@ pub fn add_item(b: &mut Body, v: &Version, id: i32, pos: [f64; 3], motion: [f32;
     }
     velocity(b, motion);
     b.bytes(&[0, 0, 0]).varint(0); // pitch, yaw, head yaw, data
+}
+
+/// Add Entity for a mob or an arrow. `data` means something else for each kind.
+pub fn add_entity(
+    b: &mut Body,
+    v: &Version,
+    id: i32,
+    kind: u16,
+    pose: &Pose,
+    motion: [f32; 3],
+    data: i32,
+) {
+    b.start(v.data.ids.add_entity)
+        .varint(id)
+        .uuid(0x6b69_6c6f_0000_4000_8000_0000_0000_0000 | id as u32 as u128)
+        .varint(v.data.entity(kind));
+    for c in pose.position() {
+        b.f64(c);
+    }
+    velocity(b, motion);
+    b.u8(pose.pitch).u8(pose.yaw).u8(pose.yaw).varint(data);
+}
+
+/// A field of Set Entity Data.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Field {
+    Byte(u8, u8),
+    Int(u8, i32),
+    Bool(u8, bool),
+}
+
+/// Burning, for field 0.
+pub const ON_FIRE: u8 = 1;
+/// Field 8: 1 for an item in use, 2 if it is in the other hand.
+pub const USING: u8 = 8;
+pub const YOUNG: u8 = 16;
+/// Field 16 of a creeper: 1 while it is about to explode.
+pub const SWELL: u8 = 16;
+pub const WOOL: u8 = 18;
+
+pub fn entity_data(b: &mut Body, v: &Version, id: i32, fields: &[Field]) {
+    b.start(v.data.ids.entity_data).varint(id);
+    for f in fields {
+        match *f {
+            Field::Byte(at, value) => b.u8(at).varint(0).u8(value),
+            Field::Int(at, value) => b.u8(at).varint(1).varint(value),
+            Field::Bool(at, value) => b.u8(at).varint(8).bool(value),
+        };
+    }
+    b.u8(0xff);
+}
+
+/// The view shakes: someone was hit from `yaw`.
+pub fn hurt_animation(b: &mut Body, v: &Version, id: i32, yaw: f32) {
+    b.start(v.data.ids.hurt_animation).varint(id).f32(yaw);
+}
+
+/// An explosion as one sees and hears it; what it does to blocks is sent on its own.
+pub fn explode(b: &mut Body, v: &Version, at: [f64; 3], radius: f32, push: Option<[f32; 3]>) {
+    b.start(v.data.ids.explode);
+    for c in at {
+        b.f64(c);
+    }
+    b.f32(radius).i32(0).bool(push.is_some());
+    for c in push.into_iter().flatten() {
+        b.f64(c as f64);
+    }
+    b.varint(v.layout.explosion_particle)
+        .varint(0)
+        .string("minecraft:entity.generic.explode")
+        .bool(false)
+        .varint(0); // no particles of blocks
+    if v.layout.explosion_sound_flag {
+        b.bool(true);
+    }
+}
+
+/// The time of day. Clients let it go on by themselves, at `rate`.
+pub fn time(b: &mut Body, v: &Version, game: i64, day: i64, rate: f32) {
+    b.start(v.data.ids.set_time)
+        .i64(game)
+        .varint(1)
+        .varint(0) // the overworld's clock
+        .varlong(day)
+        .f32(0.0)
+        .f32(rate);
 }
 
 /// Set Entity Data: what an item entity is (field 8, type 7, an item stack).
@@ -727,12 +955,12 @@ mod tests {
                 assert_eq!(r.varint().unwrap(), id, "protocol {p}");
                 assert_eq!(hex(r.rest()), want, "protocol {p}");
             };
-            set_slot(&mut b, v, 36, stone);
+            set_slot(&mut b, v, 0, 36, stone);
             check(&b, ids.container_set_slot, "0000002405010000");
-            set_slot(&mut b, v, 36, pick);
+            set_slot(&mut b, v, 0, 36, pick);
             let want = format!("0000002401{pick_id}010003fa01");
             check(&b, ids.container_set_slot, &want);
-            inventory(&mut b, v, &[ItemStack::EMPTY; 2], ItemStack::EMPTY);
+            window_items(&mut b, v, 0, &[ItemStack::EMPTY; 2], ItemStack::EMPTY);
             check(&b, ids.container_set_content, "000002000000");
             equipment(
                 &mut b,

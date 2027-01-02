@@ -9,6 +9,9 @@ use crate::players::tests::{Game, count};
 use crate::world::Face;
 use survival::Harm;
 
+mod fights;
+mod windows;
+
 const FLOOR: i32 = -60;
 
 fn ground(x: i32, z: i32) -> BlockPos {

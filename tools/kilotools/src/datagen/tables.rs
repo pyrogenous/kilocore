@@ -32,7 +32,7 @@ fn short(name: &str) -> &str {
     name.strip_prefix("minecraft:").unwrap_or(name)
 }
 
-fn camel(s: &str) -> String {
+pub fn camel(s: &str) -> String {
     let c: String = s
         .split('_')
         .map(|w| {
@@ -929,6 +929,25 @@ pub struct Remap {
     pub states: Vec<(i64, i64)>,
     pub items: Vec<(i64, i64)>,
     pub items_back: Vec<(i64, i64, i64)>,
+    pub entities: Vec<(i64, i64)>,
+    pub block_entities: Vec<(i64, i64)>,
+}
+
+/// The ranges of a built-in registry. What the other version lacks becomes `or`.
+fn remap_registry(here: &Value, there: &Value, name: &str, or: &str) -> Result<Vec<(i64, i64)>> {
+    let id = |v: &Value, e: &str| v[name]["entries"][e]["protocol_id"].as_i64();
+    let entries = here[name]["entries"].as_object().context("no registry")?;
+    let mut list: Vec<(i64, &String)> = entries
+        .iter()
+        .filter_map(|(n, e)| Some((e["protocol_id"].as_i64()?, n)))
+        .collect();
+    list.sort_unstable();
+    let mut out = Vec::new();
+    for (i, n) in list {
+        let to = id(there, n).or_else(|| id(there, or));
+        push_range(&mut out, i, to.context("no stand-in")?);
+    }
+    Ok(out)
 }
 
 fn push_range(out: &mut Vec<(i64, i64)>, from: i64, to: i64) {
@@ -958,6 +977,18 @@ pub fn remap(
         states: Vec::new(),
         items: Vec::new(),
         items_back: Vec::new(),
+        entities: remap_registry(
+            canonical.1,
+            other.1,
+            "minecraft:entity_type",
+            "minecraft:marker",
+        )?,
+        block_entities: remap_registry(
+            canonical.1,
+            other.1,
+            "minecraft:block_entity_type",
+            "minecraft:comparator",
+        )?,
     };
     let mut missing = 0;
     for (name, first, count) in list {

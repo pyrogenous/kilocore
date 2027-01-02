@@ -4,3 +4,4 @@
 /tools/target
 # The release tool stays local.
 /tools/release/
+/cache

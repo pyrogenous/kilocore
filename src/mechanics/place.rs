@@ -2,6 +2,8 @@
 //! and what they need to stay.
 
 use super::in_reach;
+use super::machines::has_window;
+use super::windows::unpacked;
 use crate::data::{BlockId, BlockState, Place, Prop, SHAPE_ONE, Support, Value, block};
 use crate::entities::PLAYER;
 use crate::net::game::UseOn;
@@ -22,7 +24,7 @@ fn value(f: Face) -> Value {
     }
 }
 
-fn face(v: Value) -> Face {
+pub fn face_of(v: Value) -> Face {
     Face::ALL
         .into_iter()
         .find(|f| value(*f) == v)
@@ -31,7 +33,7 @@ fn face(v: Value) -> Face {
 
 /// One block in the direction of a `facing` value.
 pub fn step_of(v: Value) -> [i32; 3] {
-    face(v).step()
+    face_of(v).step()
 }
 
 fn is_side(f: Face) -> bool {
@@ -39,7 +41,7 @@ fn is_side(f: Face) -> bool {
 }
 
 /// A quarter turn seen from above.
-fn clockwise(f: Face) -> Face {
+pub fn clockwise(f: Face) -> Face {
     let i = HORIZONTAL.iter().position(|h| *h == f).unwrap_or(0);
     HORIZONTAL[(i + 1) % 4]
 }
@@ -236,14 +238,14 @@ pub fn survives(world: &World, pos: BlockPos, s: BlockState) -> bool {
         Support::None => true,
         Support::Below => below().sturdy_top(),
         Support::Behind => match s.get(Prop::Facing) {
-            Some(f) => at(face(f).opposite()).sturdy_side(),
+            Some(f) => at(face_of(f).opposite()).sturdy_side(),
             None => true,
         },
         Support::Attached => match s.get(Prop::Face) {
             Some(Value::Floor) => below().sturdy_top(),
             Some(Value::Ceiling) => at(Face::Up).sturdy_side(),
             _ => match s.get(Prop::Facing) {
-                Some(f) => at(face(f).opposite()).sturdy_side(),
+                Some(f) => at(face_of(f).opposite()).sturdy_side(),
                 None => true,
             },
         },
@@ -302,11 +304,11 @@ pub fn join(world: &World, pos: BlockPos, s: BlockState) -> BlockState {
             // Another stair of the same half whose direction crosses this one's.
             let corner = |f: Face| {
                 let n = at(f);
-                let turned = n.get(Prop::Facing).map(face)?;
+                let turned = n.get(Prop::Facing).map(face_of)?;
                 let crosses = n.block().place() == Place::Stairs
                     && n.is(Prop::Half, half)
-                    && turned != face(facing)
-                    && turned != face(facing).opposite();
+                    && turned != face_of(facing)
+                    && turned != face_of(facing).opposite();
                 crosses.then_some(turned)
             };
             // The corner is only free if the stairs do not go on straight there.
@@ -316,7 +318,7 @@ pub fn join(world: &World, pos: BlockPos, s: BlockState) -> BlockState {
                     && n.is(Prop::Facing, facing)
                     && n.is(Prop::Half, half))
             };
-            let ahead = face(facing);
+            let ahead = face_of(facing);
             let left = clockwise(ahead).opposite();
             let shape = match (corner(ahead), corner(ahead.opposite())) {
                 (Some(t), _) if free(t.opposite()) => {
@@ -337,8 +339,36 @@ pub fn join(world: &World, pos: BlockPos, s: BlockState) -> BlockState {
             };
             s.with(Prop::Shape, shape)
         }
+        Place::Opposite if s.get(Prop::Type).is_some() => join_chest(world, pos, s),
         _ => s,
     }
+}
+
+/// The sides where a chest can have its other half, and what that makes it.
+fn chest_sides(s: BlockState) -> Option<[(Face, Value, Value); 2]> {
+    let right = clockwise(face_of(s.get(Prop::Facing)?));
+    Some([
+        (right, Value::Left, Value::Right),
+        (right.opposite(), Value::Right, Value::Left),
+    ])
+}
+
+/// A chest goes with the one next to it that wants to, or is a single one.
+fn join_chest(world: &World, pos: BlockPos, s: BlockState) -> BlockState {
+    let Some(sides) = chest_sides(s) else {
+        return s;
+    };
+    for (side, own, other) in sides {
+        let next = world.block(pos.offset(side.step()));
+        let goes = next.block() == s.block()
+            && next.get(Prop::Facing) == s.get(Prop::Facing)
+            && next.is(Prop::Type, other);
+        // Two that already belong together keep together.
+        if goes && (s.is(Prop::Type, own) || s.is(Prop::Type, Value::Single)) {
+            return s.with(Prop::Type, own);
+        }
+    }
+    s.with(Prop::Type, Value::Single)
 }
 
 /// Whether a fence, pane or wall joins its neighbour in a direction.
@@ -347,7 +377,7 @@ fn connects(from: BlockId, to: BlockState, towards: Face) -> bool {
     let gate = other.place() == Place::Along
         && to
             .get(Prop::Facing)
-            .is_some_and(|f| face(f) != towards && face(f) != towards.opposite());
+            .is_some_and(|f| face_of(f) != towards && face_of(f) != towards.opposite());
     // Fences are a block and a half high, panes are not.
     let fence = |b: BlockId| b.state().shape().first().is_some_and(|s| s[4] > 32);
     match (from.place(), other.place()) {
@@ -408,6 +438,12 @@ impl Hub {
             return false;
         }
         let clicked = self.world.block(u.pos);
+        if !sneaking && has_window(clicked) && self.open(i, u.pos, clicked) {
+            return true;
+        }
+        if !self.features.building {
+            return false;
+        }
         if clicked.block().opens() && !sneaking {
             self.toggle(u.pos, clicked);
             return true;
@@ -425,6 +461,12 @@ impl Hub {
             return false;
         }
         self.change(pos, state);
+        if held.extra > 0
+            && let Some(contents) = unpacked(held)
+        {
+            self.world.set_contents(pos, contents);
+        }
+        self.start_working(pos);
         // The second half of doors, tall plants and beds.
         if let Some(step) = super::other_half(state) {
             let half = pos.offset(step);
@@ -510,6 +552,21 @@ impl Hub {
             let free = self.world.block(other).block().replaceable();
             if !free || !(MIN_Y..MIN_Y + HEIGHT).contains(&other.y) {
                 return None;
+            }
+        }
+        if state.is(Prop::Type, Value::Single)
+            && !self.entries[i].state.sneaking
+            && let Some(sides) = chest_sides(state)
+        {
+            // Becomes the other half of a single chest that looks the same way.
+            let alone = |f: Face| {
+                let next = self.world.block(pos.offset(f.step()));
+                next.block() == block
+                    && next.is(Prop::Type, Value::Single)
+                    && next.get(Prop::Facing) == state.get(Prop::Facing)
+            };
+            if let Some((_, own, _)) = sides.into_iter().find(|s| alone(s.0)) {
+                return Some((pos, state.with(Prop::Type, own)));
             }
         }
         Some((pos, join(&self.world, pos, state)))

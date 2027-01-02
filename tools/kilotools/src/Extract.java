@@ -11,6 +11,12 @@
 //     weirdness and offset
 //   F two hexadecimal digits per block state: 1 solid, 2 to 64 sturdy sides in the order of
 //     Direction, 128 a full cube to bump into
+//
+// A third one has what mobs and block entities need:
+//
+//   E block type
+//   M id name width height category, then the attributes max health, movement speed, attack
+//     damage, armor, follow range and knockback resistance
 
 import com.mojang.datafixers.util.Pair;
 import java.io.PrintWriter;
@@ -25,6 +31,10 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.Climate;
@@ -93,6 +103,25 @@ public class Extract {
         out.println(b);
     }
 
+    @SuppressWarnings("unchecked")
+    static void rules(PrintWriter out) {
+        for (var t : BuiltInRegistries.BLOCK_ENTITY_TYPE)
+            for (Block b : BuiltInRegistries.BLOCK)
+                if (t.isValid(b.defaultBlockState())) out.println("E\t" + BuiltInRegistries.BLOCK.getId(b) + "\t"
+                        + BuiltInRegistries.BLOCK_ENTITY_TYPE.getId(t));
+        for (EntityType<?> t : BuiltInRegistries.ENTITY_TYPE) {
+            if (!DefaultAttributes.hasSupplier(t)) continue;
+            var a = DefaultAttributes.getSupplier((EntityType<? extends LivingEntity>) t);
+            StringBuilder s = new StringBuilder("M\t" + BuiltInRegistries.ENTITY_TYPE.getId(t) + "\t"
+                    + EntityType.getKey(t).getPath() + "\t" + t.getWidth() + "\t" + t.getHeight() + "\t"
+                    + t.getCategory().getName());
+            for (var at : List.of(Attributes.MAX_HEALTH, Attributes.MOVEMENT_SPEED, Attributes.ATTACK_DAMAGE,
+                    Attributes.ARMOR, Attributes.FOLLOW_RANGE, Attributes.KNOCKBACK_RESISTANCE))
+                s.append('\t').append(a.hasAttribute(at) ? a.getBaseValue(at) : 0.0);
+            out.println(s);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
@@ -138,6 +167,9 @@ public class Extract {
         try (PrintWriter out = new PrintWriter(args[1], "UTF-8")) {
             climates(out);
             states(out);
+        }
+        try (PrintWriter out = new PrintWriter(args[2], "UTF-8")) {
+            rules(out);
         }
         System.exit(0);
     }

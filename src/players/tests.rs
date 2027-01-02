@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 fn new_players(max: i32) -> Players {
     let world = World::flat();
-    Players::new(max, Some(256), 2, world, &["Admin".into()])
+    Players::new(max, Some(256), 2, world, &["Admin".into()]).with_features(Features::QUIET)
 }
 
 fn players(max: i32) -> Arc<Players> {
@@ -51,16 +51,20 @@ fn frames(h: &Handle) -> VecDeque<Bytes> {
     q
 }
 
-/// Every packet waiting for this player as (id, body). All are small, so none is
-/// compressed.
+/// Every packet waiting for this player as (id, body).
 fn received(h: &Handle) -> Vec<(i32, Vec<u8>)> {
     let mut out = Vec::new();
     for f in frames(h) {
         let mut r = Reader::new(&f);
         while r.remaining() > 0 {
             let packet = r.prefixed("frame", 4096).unwrap();
-            assert_eq!(packet[0], 0, "not compressed");
-            let (id, mut body) = split_id(&packet[1..]).unwrap();
+            let mut packet = Reader::new(packet);
+            let packed = packet.varint().unwrap() > 0;
+            let mut data = packet.rest().to_vec();
+            if packed {
+                data = miniz_oxide::inflate::decompress_to_vec_zlib(&data).unwrap();
+            }
+            let (id, mut body) = split_id(&data).unwrap();
             out.push((id, body.rest().to_vec()));
         }
     }
@@ -120,13 +124,15 @@ impl Game {
 }
 
 /// What a player is told about themselves after joining.
-fn own_state(v: &versions::Ids) -> [i32; 6] {
+fn own_state(v: &versions::Ids) -> [i32; 8] {
     [
         v.commands,
         v.player_abilities,
         v.entity_event,
         v.set_held_slot,
         v.container_set_content,
+        v.update_recipes,
+        v.set_time,
         v.set_health,
     ]
 }

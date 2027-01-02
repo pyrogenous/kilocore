@@ -55,6 +55,17 @@ fn pack(light: &[u8]) -> Vec<[u8; 2048]> {
 }
 
 impl Light {
+    /// Light from blocks and from the sky at a place in the chunk.
+    pub fn at(&self, x: usize, y: i32, z: usize) -> (u8, u8) {
+        let y = (y - super::MIN_Y) as usize;
+        let i = (y % 16) << 8 | z << 4 | x;
+        let level = |l: &[[u8; 2048]], above: u8| {
+            l.get(y / 16)
+                .map_or(above, |s| s[i / 2] >> (i % 2 * 4) & 15)
+        };
+        (level(&self.block, 0), level(&self.sky, 15))
+    }
+
     pub fn of(chunk: &Chunk) -> Self {
         let top = chunk
             .sections
@@ -152,6 +163,8 @@ mod tests {
         let mut c = Chunk {
             sections: [Section::AIR; SECTIONS],
             biomes: [const { Biomes::Uniform(Biome::PLAINS) }; SECTIONS],
+            contents: Vec::new(),
+            settlers: Vec::new(),
         };
         c.sections[0] = Section::Uniform(block::STONE.state());
         // A tunnel three below the surface, open to the sky at x = 0.

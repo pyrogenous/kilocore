@@ -10,7 +10,7 @@
 //!   section: Short block count, Short fluid count, blocks container, biomes container
 //!   container: Byte bits, palette (bits 0: VarInt value; else VarInt n, VarInt[n]),
 //!              Long[] data (length implied by bits, no prefix)
-//! block entities: VarInt 0
+//! block entities: VarInt n, (Byte x and z, Short y, VarInt type, NBT or a zero)*
 //! light: BitSet sky, BitSet block, BitSet empty sky, BitSet empty block,
 //!        VarInt n, (VarInt 2048, Byte[2048])* sky, VarInt n, (...)* block
 //! BitSet: 26.3 sends `BitSet.toByteArray()` (VarInt length, little-endian bytes);
@@ -24,8 +24,11 @@ use super::compression::Prebuilt;
 use super::conn;
 use super::varint;
 use super::versions::Version;
+use crate::data::Place;
+use crate::save::nbt::{Compound, Tag};
 use crate::world::{
-    Biome, Biomes, Chunk, ChunkPos, HEIGHT, Light, SECTIONS, Section, VOLUME, longs, pack_longs,
+    Biome, Biomes, BlockPos, Chunk, ChunkPos, HEIGHT, Light, SECTIONS, Section, VOLUME, longs,
+    menu_of, pack_longs,
 };
 use bytes::Bytes;
 
@@ -104,7 +107,7 @@ fn write_tail(chunk: &Chunk, v: &Version, out: &mut Vec<u8>) {
     }
     varint_into(data.len() as i32, out);
     out.extend_from_slice(&data);
-    varint_into(0, out); // block entities
+    write_block_entities(chunk, v, out);
 
     // Light sections run from one below the world to one above it. Above the ones that
     // were worked out the sky is clear.
@@ -132,6 +135,35 @@ fn write_tail(chunk: &Chunk, v: &Version, out: &mut Vec<u8>) {
             });
         }
     }
+}
+
+/// Clients only draw a chest or a sign if it is listed here. What is in a chest is
+/// nobody's business until it is opened; what is on a sign everyone can see.
+fn write_block_entities(chunk: &Chunk, v: &Version, out: &mut Vec<u8>) {
+    let (mut n, mut list) = (0, Vec::new());
+    let contents: Vec<_> = chunk.contents.iter().collect();
+    chunk.with_entities(|x, y, z, state| {
+        let block = state.block();
+        let kind = match (block.entity(), v.layout.bed_entity) {
+            (Some(kind), _) => v.data.block_entity(kind),
+            (None, Some(bed)) if block.place() == Place::Bed => bed,
+            _ => return,
+        };
+        n += 1;
+        list.push((x << 4 | z) as u8);
+        list.extend_from_slice(&(y as i16).to_be_bytes());
+        varint_into(kind, &mut list);
+        let here = |p: &BlockPos| (p.x & 15, p.y, p.z & 15) == (x as i32, y, z as i32);
+        let data = contents.iter().find(|c| here(&c.0));
+        match data.and_then(|c| c.1.other.as_ref()) {
+            Some(shown) if menu_of(block).is_none() => {
+                list.extend_from_slice(&Tag::Compound(Compound::clone(shown)).to_network());
+            }
+            _ => list.push(0),
+        }
+    });
+    varint_into(n, out);
+    out.extend_from_slice(&list);
 }
 
 fn varint_into(v: i32, out: &mut Vec<u8>) {
@@ -255,7 +287,8 @@ pub mod tests {
     use crate::net::buf::Reader;
     use crate::net::versions;
     use crate::world::generate::{Flat, Hills, WorldGenerator};
-    use crate::world::{MIN_Y, SEA_LEVEL};
+    use crate::world::{Contents, MIN_Y, SEA_LEVEL};
+    use std::sync::Arc;
 
     fn v(protocol: i32) -> &'static Version {
         versions::get(protocol).unwrap()
@@ -320,7 +353,11 @@ pub mod tests {
             })
             .collect();
         assert_eq!(d.remaining(), 0);
-        assert_eq!(r.varint().unwrap(), 0, "block entities");
+        for _ in 0..r.varint().unwrap() {
+            r.bytes(3).unwrap(); // where
+            assert!(r.varint().unwrap() >= 0);
+            assert_eq!(r.u8().unwrap(), 0, "no data");
+        }
         let mut mask = || {
             let n = r.varint().unwrap() as usize;
             if v.layout.bitset_as_bytes {
@@ -424,6 +461,33 @@ pub mod tests {
                 }
                 assert!(c.sky[20].is_some(), "sky above y = {SEA_LEVEL}");
             }
+        }
+    }
+
+    #[test]
+    fn chests_and_signs_are_listed() {
+        let mut c = Flat.generate(0, 0);
+        c.set(3, 70, 5, block::CHEST.state());
+        c.set(4, 70, 5, block::OAK_SIGN.state());
+        c.set(5, 70, 5, block::RED_BED.state());
+        let text = Compound::default().with("a", 1);
+        let data = Contents {
+            other: Some(Arc::new(text)),
+            ..Default::default()
+        };
+        c.set_contents(BlockPos::new(16 + 4, 70, -16 + 5), Some(data.clone()));
+        c.set_contents(BlockPos::new(16 + 3, 70, -16 + 5), Some(data));
+        for (p, n) in [(775, 3), (776, 2), (777, 2)] {
+            let mut out = Vec::new();
+            write_block_entities(&c, v(p), &mut out);
+            let (chest, sign) = (v(p).data.block_entity(1), v(p).data.block_entity(7));
+            let mut want = vec![n, 0x35, 0, 70, chest as u8, 0];
+            want.extend([0x45, 0, 70, sign as u8]);
+            want.extend([10, 3, 0, 1, b'a', 0, 0, 0, 1, 0]);
+            if p == 775 {
+                want.extend([0x55, 0, 70, 25, 0]);
+            }
+            assert_eq!(out, want, "protocol {p}");
         }
     }
 

@@ -111,6 +111,13 @@ impl Tag {
         }
     }
 
+    /// The way packets have it: without a name.
+    pub fn to_network(&self) -> Vec<u8> {
+        let mut out = vec![self.id()];
+        self.write(&mut out);
+        out
+    }
+
     pub fn compound(&self) -> Option<&Compound> {
         match self {
             Tag::Compound(c) => Some(c),

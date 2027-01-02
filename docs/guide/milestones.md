@@ -30,8 +30,12 @@ Players see each other and [chat](./chat), and the player list tells the truth. 
 
 Worlds and players are [still there](./world#saving) when you come back, in the format of the official game. And a seed now gives the [same land as in Minecraft 26.3](./world#how-close-it-is-to-the-official-game): terrain, biomes, caves, ores, trees and plants.
 
+## M7: Something to do <Badge type="info" text="Being measured" />
+
+[Villages and other structures](./structures), crafting, chests and furnaces, fighting, animals and monsters, day and night. Every part has a [switch](./features), and worlds of the official game can be [imported](./import).
+
 ## After that
 
-Villages and the other structures, to complete the worlds. Then the rest of the game, piece by piece: crafting, chests and furnaces, flowing water and falling sand, day and night, fighting, mobs and redstone.
+The rest of the game, piece by piece: the missing structures, experience and enchanting, flowing water and falling sand, growing crops, redstone, the Nether and the End.
 
 There are no dates on purpose: a step is finished when it works and the measurements are good. To speed things up, [lend a hand](./contributing).

@@ -1,13 +1,20 @@
 //! A column of sections, from the bottom of the world to the top.
 
+use super::contents::{Contents, List};
 use super::section::{Section, VOLUME};
-use super::{Biomes, HEIGHT, MIN_Y, SECTIONS};
-use crate::data::BlockState;
+use super::{Biomes, BlockPos, HEIGHT, MIN_Y, SECTIONS};
+use crate::data::{BlockState, Place};
+use crate::save::nbt::Compound;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chunk {
     pub sections: [Section; SECTIONS],
     pub biomes: [Biomes; SECTIONS],
+    /// What its blocks hold.
+    pub contents: List,
+    /// Mobs that live here since the chunk was made, until they are let out.
+    pub settlers: Vec<Compound>,
 }
 
 /// Section and index in it of a block: `x` and `z` in the chunk, `y` in the world.
@@ -27,6 +34,8 @@ impl Chunk {
                 parts.next().map_or(Section::AIR, Section::from_states)
             }),
             biomes,
+            contents: Vec::new(),
+            settlers: Vec::new(),
         }
     }
 
@@ -41,6 +50,45 @@ impl Chunk {
         Some(self.sections[s].set(i, state))
     }
 
+    pub fn contents(&self, p: BlockPos) -> Option<&Arc<Contents>> {
+        self.contents.iter().find(|c| c.0 == p).map(|c| &c.1)
+    }
+
+    /// `None` takes them away.
+    pub fn set_contents(&mut self, p: BlockPos, new: Option<Contents>) {
+        let at = self.contents.iter().position(|c| c.0 == p);
+        match (at, new) {
+            (Some(i), Some(new)) => self.contents[i].1 = Arc::new(new),
+            (Some(i), None) => drop(self.contents.swap_remove(i)),
+            (None, Some(new)) => self.contents.push((p, Arc::new(new))),
+            (None, None) => {}
+        }
+    }
+
+    /// Calls `f` with (x, y, z) and the state of every block that has a block entity,
+    /// and of beds, which used to.
+    pub fn with_entities(&self, mut f: impl FnMut(usize, i32, usize, BlockState)) {
+        for (i, s) in self.sections.iter().enumerate() {
+            let has = |s: &BlockState| {
+                let b = s.block();
+                b.entity().is_some() || b.place() == Place::Bed
+            };
+            let some = match s.view() {
+                Some(v) if v.palette.is_empty() => true,
+                Some(v) => v.palette.iter().any(has),
+                None => has(&s.get(0)),
+            };
+            if some {
+                s.for_each(|at, state| {
+                    if has(&state) {
+                        let y = MIN_Y + (i * 16 + (at >> 8)) as i32;
+                        f(at & 15, y, at >> 4 & 15, state);
+                    }
+                });
+            }
+        }
+    }
+
     /// Y of the first free block above everything that stops movement in a column.
     pub fn surface(&self, x: usize, z: usize) -> i32 {
         (MIN_Y..MIN_Y + HEIGHT)
@@ -53,6 +101,8 @@ impl Chunk {
         size_of::<Self>()
             + self.sections.iter().map(Section::heap_size).sum::<usize>()
             + self.biomes.iter().map(Biomes::heap_size).sum::<usize>()
+            + self.contents.capacity() * size_of::<(BlockPos, Arc<Contents>)>()
+            + self.contents.iter().map(|c| c.1.heap_size()).sum::<usize>()
     }
 }
 
@@ -67,6 +117,8 @@ mod tests {
         let mut c = Chunk {
             sections: [Section::AIR; SECTIONS],
             biomes: [const { Biomes::Uniform(Biome::PLAINS) }; SECTIONS],
+            contents: Vec::new(),
+            settlers: Vec::new(),
         };
         let stone = block::STONE.state();
         for (x, y, z) in [(0, MIN_Y, 0), (15, 0, 7), (3, 319, 15), (8, -1, 8)] {

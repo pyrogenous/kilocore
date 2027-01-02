@@ -516,6 +516,8 @@ async fn survival_in_a_generated_world() {
     let health = c.until_id("less health", c.ids().set_health).await;
     assert!(Reader::new(&health).f32().unwrap() < 20.0);
     for h in [8, 8, 8, 8] {
+        // Nobody is hurt twice within half a second.
+        tokio::time::sleep(Duration::from_millis(600)).await;
         c.walk([x, y + h as f64, z], false).await;
         for p in fall(h) {
             c.walk(p, p[1] == y).await;

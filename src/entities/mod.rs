@@ -1,10 +1,12 @@
 //! Things in the world that are not players.
 //!
-//! Each kind keeps its data as a structure of arrays, so a tick walks tightly packed
-//! memory and only over what moves. Projectiles and mobs will be further kinds with
-//! their own arrays, sharing [`step`] for movement.
+//! Items, the most numerous kind, keep their data as a structure of arrays, so a tick walks tightly packed
+//! memory and only over what moves. All of them share [`step`] for movement.
 
+pub mod arrows;
 mod items;
+pub mod mobs;
+pub mod path;
 
 pub use items::{Items, SavedItem, chunk_of};
 

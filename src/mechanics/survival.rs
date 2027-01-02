@@ -1,6 +1,7 @@
 //! Health, hunger, damage, death and coming back.
 
 use super::block_at;
+use super::combat::By;
 use crate::data::{Food, block};
 use crate::inventory::ItemStack;
 use crate::net::game;
@@ -19,6 +20,9 @@ const EXHAUSTION: f32 = 4.0;
 const PERIOD: u32 = 10;
 /// Blocks one can fall unharmed.
 const SAFE_FALL: f32 = 3.0;
+/// Half a second after a hit in which only a harder one counts. One less than the
+/// period of the surroundings, which hurt every time.
+const SAFE_TICKS: u32 = PERIOD;
 /// Breath in ticks.
 const AIR: i16 = 300;
 
@@ -32,6 +36,10 @@ pub enum Harm {
     Starve,
     Void,
     Cactus,
+    Mob,
+    Player,
+    Arrow,
+    Explosion,
 }
 
 impl Harm {
@@ -43,10 +51,22 @@ impl Harm {
             Harm::Starve => "minecraft:starve",
             Harm::Void => "minecraft:out_of_world",
             Harm::Cactus => "minecraft:cactus",
+            Harm::Mob => "minecraft:mob_attack",
+            Harm::Player => "minecraft:player_attack",
+            Harm::Arrow => "minecraft:arrow",
+            Harm::Explosion => "minecraft:explosion",
         }
     }
 
-    fn message(self, name: &str) -> String {
+    /// Whether it is someone's doing, and not the world's.
+    fn is_attack(self) -> bool {
+        matches!(
+            self,
+            Harm::Mob | Harm::Player | Harm::Arrow | Harm::Explosion
+        )
+    }
+
+    fn message(self, name: &str, by: Option<&By>) -> String {
         let how = match self {
             Harm::Fall => "hit the ground too hard",
             Harm::Drown => "drowned",
@@ -54,7 +74,13 @@ impl Harm {
             Harm::Starve => "starved to death",
             Harm::Void => "fell out of the world",
             Harm::Cactus => "was pricked to death",
+            Harm::Mob | Harm::Player => "was slain",
+            Harm::Arrow => "was shot",
+            Harm::Explosion => "was blown up",
         };
+        if let Some(by) = by {
+            return format!("{name} {how} by {}", by.name);
+        }
         format!("{name} {how}")
     }
 }
@@ -103,7 +129,16 @@ impl Vitals {
 
     /// Hunger over some ticks: spends exhaustion, heals the well-fed. Returns the
     /// damage of an empty stomach.
-    fn digest(&mut self, ticks: u32) -> f32 {
+    fn digest(&mut self, ticks: u32, hunger: bool) -> f32 {
+        if !hunger {
+            // As on peaceful difficulty.
+            self.timer += ticks;
+            if self.timer >= 20 {
+                self.timer = 0;
+                self.health = (self.health + 1.0).min(MAX_HEALTH);
+            }
+            return 0.0;
+        }
         if self.exhaustion >= EXHAUSTION {
             self.exhaustion -= EXHAUSTION;
             if self.saturation > 0.0 {
@@ -161,6 +196,9 @@ pub struct Meal {
 
 impl Hub {
     pub(super) fn start_eating(&mut self, i: usize, off: bool) {
+        if !self.features.hunger {
+            return;
+        }
         let now = self.ticks;
         let s = &mut self.entries[i].state;
         let slot = s.inventory.hand(off);
@@ -253,7 +291,7 @@ impl Hub {
         if feet[1] < MIN_Y as f64 - 64.0 {
             harm.push((Harm::Void, 4.0));
         }
-        let starving = v.digest(PERIOD);
+        let starving = v.digest(PERIOD, self.features.hunger);
         if starving > 0.0 {
             harm.push((Harm::Starve, starving));
         }
@@ -293,31 +331,65 @@ impl Hub {
     }
 
     pub fn hurt(&mut self, i: usize, kind: Harm, amount: f32) {
+        self.hurt_by(i, kind, amount, None);
+    }
+
+    /// Hurts a player. Returns whether it did something.
+    pub(super) fn hurt_by(&mut self, i: usize, kind: Harm, amount: f32, by: Option<&By>) -> bool {
+        let always = matches!(kind, Harm::Void | Harm::Starve) || kind.is_attack();
+        if !self.features.damage && !always {
+            return false;
+        }
         let e = &mut self.entries[i];
         if e.state.vitals.dead || !e.state.mode.is_mortal() {
-            return;
+            return false;
         }
+        let mut amount = amount;
+        let (at, last) = e.state.hit;
+        // Right after a hit only a harder one counts, by what it is harder.
+        if last > 0.0 && self.ticks.wrapping_sub(at) < SAFE_TICKS {
+            if amount <= last {
+                return false;
+            }
+            e.state.hit.1 = amount;
+            amount -= last;
+        } else {
+            e.state.hit = (self.ticks, amount);
+        }
+        if kind.is_attack() || matches!(kind, Harm::Lava | Harm::Cactus) {
+            amount = self.armored(i, amount);
+        }
+        let e = &mut self.entries[i];
         let v = &mut e.state.vitals;
         v.health = (v.health - amount).max(0.0);
         v.exhaust(0.1);
         let dead = v.health <= 0.0;
         let id = e.handle.entity_id;
+        let from = by.map(|b| b.id);
         self.show_player_and_self(i, |enc, v| {
             let types = v.data.registry("minecraft:damage_type");
             let kind = types.and_then(|r| r.index_of(kind.name())).unwrap_or(0);
-            enc.add(|b| game::damage(b, v, id, kind)).finish()
+            enc.add(|b| game::damage(b, v, id, kind, from)).finish()
         });
         if dead {
-            self.die(i, kind);
+            self.die(i, kind, by);
         }
+        true
     }
 
-    fn die(&mut self, i: usize, kind: Harm) {
+    fn die(&mut self, i: usize, kind: Harm, by: Option<&By>) {
+        self.lower(i, false);
+        self.shut_window(i);
         let e = &mut self.entries[i];
         e.state.vitals.dead = true;
         e.state.dig = None;
         e.state.meal = None;
-        let items = e.state.inventory.take_all();
+        // With nowhere to put them, the dead keep their things.
+        let items = if self.features.item_drops {
+            e.state.inventory.take_all()
+        } else {
+            Vec::new()
+        };
         let (id, name) = (e.handle.entity_id, e.handle.name().to_owned());
         let at = e.handle.pose().position();
         self.sync(i);
@@ -327,8 +399,9 @@ impl Hub {
             let motion = [turn.cos() * speed, 0.2, turn.sin() * speed];
             self.spawn_item(s, [at[0], at[1] + 1.3, at[2]], motion, super::THROW_DELAY);
         }
-        let text = json!(kind.message(&name));
-        tracing::info!("{}", kind.message(&name));
+        let message = kind.message(&name, by);
+        tracing::info!("{message}");
+        let text = json!(message);
         self.show_player(i, |enc, v| {
             enc.add(|b| game::entity_event(b, v, id, game::ENTITY_DEATH))
                 .finish()

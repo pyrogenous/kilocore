@@ -8,24 +8,26 @@
 //! world/data/minecraft/world_gen_settings.dat       seed and kind of terrain
 //! world/data/kilocore/{items,operators}.dat         items on the ground, operators
 //! world/dimensions/minecraft/overworld/region/      chunks
+//! world/dimensions/minecraft/overworld/entities/    animals, monsters, villagers
+//! world/data/minecraft/world_clocks.dat             time of day
 //! ```
 //!
 //! Only chunks that someone changed are saved; the others come out of the seed again.
 //! Files are replaced as a whole or, for chunks, written next to the old data, so a
 //! crash at any moment leaves the last complete version.
 
-mod chunk;
-mod nbt;
+pub mod chunk;
+pub mod nbt;
 mod player;
 mod region;
 
-pub use player::PlayerData;
+pub use player::{PlayerData, item_tag, read_item};
 
 use crate::entities::SavedItem;
 use crate::world::{Chunk, ChunkPos};
 use nbt::{Compound, Tag};
 use region::{Regions, pack, unpack, write_safely};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -33,8 +35,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Minecraft 26.3.
-const DATA_VERSION: i32 = 5023;
-const VERSION_NAME: &str = "26.3";
+pub const DATA_VERSION: i32 = 5023;
+pub const VERSION_NAME: &str = "26.3";
 /// The version of the region files, the same for many years.
 const ANVIL: i32 = 19133;
 /// Chunks written at once.
@@ -48,13 +50,73 @@ const ITEMS: &str = "data/kilocore/items.dat";
 const OPERATORS: &str = "data/kilocore/operators.dat";
 const REGIONS: &str = "dimensions/minecraft/overworld/region";
 const PLAYERS: &str = "players/data";
+const ENTITIES: &str = "dimensions/minecraft/overworld/entities";
+const CLOCKS: &str = "data/minecraft/world_clocks.dat";
+const OVERWORLD: &str = "minecraft:overworld";
 
 /// What decides how new chunks look.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Terrain {
     pub seed: i64,
-    pub flat: bool,
+    pub land: Land,
     pub structures: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Land {
+    Natural,
+    Flat,
+    /// Nothing at all: maps that someone built are often like this.
+    Void,
+}
+
+/// The parts of a world from elsewhere that are written anew.
+pub struct Imported {
+    pub name: String,
+    pub terrain: Terrain,
+    pub spawn: Option<[i32; 3]>,
+    /// How long it was played.
+    pub ticks: i64,
+    pub time: Option<i64>,
+}
+
+impl Imported {
+    pub fn write(&self, dir: &Path) -> io::Result<()> {
+        write(&dir.join(GENERATION), &self.terrain.encode())?;
+        if let Some(time) = self.time {
+            let clock = Compound::default().with("total_ticks", time);
+            let clocks = Compound::default().with(OVERWORLD, clock);
+            write(&dir.join(CLOCKS), &data_file(clocks))?;
+        }
+        let mut level = new_level();
+        let mut data = level.compound("Data").cloned().unwrap_or_default();
+        data.set("LevelName", self.name.as_str());
+        data.set("Time", self.ticks);
+        if let Some(pos) = self.spawn {
+            set_spawn(&mut data, pos);
+        }
+        level.set("Data", data);
+        write(&dir.join(LEVEL), &level)
+    }
+
+    /// Adds a player who has no file yet.
+    pub fn write_player(&self, dir: &Path, uuid: u128, c: &Compound) -> io::Result<()> {
+        let path = player_file(dir, uuid);
+        if path.exists() {
+            return Ok(());
+        }
+        write(&path, c)
+    }
+}
+
+fn set_spawn(data: &mut Compound, pos: [i32; 3]) {
+    let spawn = Compound::default()
+        .with("dimension", OVERWORLD)
+        .with("pos", pos.to_vec())
+        .with("yaw", 0.0f32)
+        .with("pitch", 0.0f32);
+    data.set("spawn", spawn);
+    data.set("initialized", true);
 }
 
 struct Disk {
@@ -62,6 +124,7 @@ struct Disk {
     /// Released when the file is closed.
     _lock: File,
     chunks: Mutex<Regions>,
+    entities: Mutex<Regions>,
 }
 
 /// Where a world is kept. Without a folder nothing outlives the server.
@@ -70,6 +133,16 @@ pub struct Save {
     disk: Option<Disk>,
     /// Players not written yet, the latest last.
     players: Mutex<VecDeque<(u128, PlayerData)>>,
+    mobs: Mutex<Waiting>,
+}
+
+/// Mobs that are not written yet, by chunk.
+#[derive(Default)]
+struct Waiting {
+    /// All there are in a chunk, whatever the disk says.
+    all: HashMap<ChunkPos, Vec<Compound>>,
+    /// Some that walked into a chunk nobody saw.
+    more: HashMap<ChunkPos, Vec<Compound>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -81,14 +154,14 @@ fn error(e: impl Into<String>) -> io::Error {
     io::Error::other(e.into())
 }
 
-fn now() -> i64 {
+pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
 }
 
 /// A file that may not be there.
-fn read(path: &Path) -> io::Result<Option<Compound>> {
+pub fn read_file(path: &Path) -> io::Result<Option<Compound>> {
     match fs::read(path) {
         Ok(b) => Compound::from_gzip(&b)
             .map(Some)
@@ -100,11 +173,11 @@ fn read(path: &Path) -> io::Result<Option<Compound>> {
 
 /// The same, or the version before if it is damaged.
 fn read_or_old(path: &Path) -> io::Result<Option<Compound>> {
-    let first = match read(path) {
+    let first = match read_file(path) {
         Ok(Some(c)) => return Ok(Some(c)),
         other => other,
     };
-    match read(&old(path)) {
+    match read_file(&old(path)) {
         Ok(Some(c)) => {
             tracing::error!("{} is damaged; using the version before", path.display());
             Ok(Some(c))
@@ -161,7 +234,7 @@ impl Terrain {
                 .with("type", "minecraft:multi_noise")
                 .with("preset", name)
         };
-        let overworld = if self.flat {
+        let overworld = if self.land != Land::Natural {
             let layer = |block: &str, height: i32| {
                 Tag::from(
                     Compound::default()
@@ -169,19 +242,20 @@ impl Terrain {
                         .with("height", height),
                 )
             };
+            let layers = match self.land {
+                Land::Void => vec![layer("minecraft:air", 1)],
+                _ => vec![
+                    layer("minecraft:bedrock", 1),
+                    layer("minecraft:dirt", 2),
+                    layer("minecraft:grass_block", 1),
+                ],
+            };
             let settings = Compound::default()
                 .with("biome", "minecraft:plains")
                 .with("features", false)
                 .with("lakes", false)
                 .with("structure_overrides", Vec::<Tag>::new())
-                .with(
-                    "layers",
-                    vec![
-                        layer("minecraft:bedrock", 1),
-                        layer("minecraft:dirt", 2),
-                        layer("minecraft:grass_block", 1),
-                    ],
-                );
+                .with("layers", layers);
             Compound::default()
                 .with("type", "minecraft:overworld")
                 .with(
@@ -220,13 +294,29 @@ impl Terrain {
             .and_then(|d| d.compound("generator"));
         let kind = generator.and_then(|g| g.str("type")).unwrap_or_default();
         let settings = generator.and_then(|g| g.str("settings"));
-        let flat = kind == "minecraft:flat";
-        if !flat && (kind, settings) != ("minecraft:noise", Some("minecraft:overworld")) {
-            return Err(error("only default and superflat worlds are supported"));
-        }
+        let land = match (kind, settings) {
+            ("minecraft:noise", Some("minecraft:overworld")) => Land::Natural,
+            ("minecraft:flat", _) => {
+                let settings = generator.and_then(|g| g.compound("settings"));
+                let layers = settings.and_then(|s| s.list("layers")).unwrap_or_default();
+                let air =
+                    |l: &Tag| l.compound().and_then(|l| l.str("block")) == Some("minecraft:air");
+                if layers.iter().all(air) {
+                    Land::Void
+                } else {
+                    Land::Flat
+                }
+            }
+            _ => {
+                return Err(error(
+                    "only default and superflat worlds are supported; kilocore import can \
+                     take over others",
+                ));
+            }
+        };
         Ok(Self {
             seed: data.int("seed").ok_or_else(|| error("no seed"))?,
-            flat,
+            land,
             structures: data.int("generate_structures") != Some(0),
         })
     }
@@ -262,12 +352,12 @@ impl Save {
                     }
                     _ => {
                         return Err(error(format!(
-                            "it was saved by an older version of Minecraft; \
-                             open it once in {VERSION_NAME} to update it"
+                            "it was saved by an older version of Minecraft than {VERSION_NAME}; \
+                             use kilocore import"
                         )));
                     }
                 }
-                let settings = read(&dir.join(GENERATION))?;
+                let settings = read_file(&dir.join(GENERATION))?;
                 Terrain::decode(
                     &settings.ok_or_else(|| error(format!("{GENERATION} is missing")))?,
                 )?
@@ -284,8 +374,10 @@ impl Save {
                 dir: dir.to_owned(),
                 _lock: lock,
                 chunks: Mutex::new(Regions::new(dir.join(REGIONS))),
+                entities: Mutex::new(Regions::new(dir.join(ENTITIES))),
             }),
             players: Mutex::default(),
+            mobs: Mutex::default(),
         };
         Ok((save, terrain))
     }
@@ -305,7 +397,11 @@ impl Save {
     }
 
     fn read_chunk(disk: &Disk, at: ChunkPos) -> io::Result<Option<Compound>> {
-        let Some((kind, data)) = lock(&disk.chunks).read(at)? else {
+        Self::read_from(&disk.chunks, at)
+    }
+
+    fn read_from(regions: &Mutex<Regions>, at: ChunkPos) -> io::Result<Option<Compound>> {
+        let Some((kind, data)) = lock(regions).read(at)? else {
             return Ok(None);
         };
         Compound::from_bytes(&unpack(kind, data)?).map(Some)
@@ -355,6 +451,121 @@ impl Save {
             done(&batch.iter().map(|(at, _)| *at).collect::<Vec<_>>());
         }
         Ok(())
+    }
+
+    /// The entities of a chunk if that does not need the disk. They are the caller's
+    /// now, until [`Self::keep_mobs`].
+    pub fn mobs_in_memory(&self, at: ChunkPos) -> Option<Vec<Compound>> {
+        let mut waiting = lock(&self.mobs);
+        let mut list = match waiting.all.remove(&at) {
+            Some(list) => list,
+            None => {
+                if let Some(disk) = &self.disk
+                    && disk.entities.try_lock().ok()?.contains(at).unwrap_or(true)
+                {
+                    return None;
+                }
+                Vec::new()
+            }
+        };
+        list.extend(waiting.more.remove(&at).unwrap_or_default());
+        Some(list)
+    }
+
+    /// The same for those on disk. Takes a moment.
+    pub fn load_mobs(&self, at: ChunkPos) -> Vec<Compound> {
+        let from_disk = || {
+            let c = Self::read_from(&self.disk.as_ref()?.entities, at);
+            let c = c.unwrap_or_else(|e| {
+                tracing::error!("the mobs of chunk {}, {} are lost: {e}", at.0, at.1);
+                None
+            })?;
+            let list = c.list("Entities")?.iter();
+            Some(list.filter_map(|t| t.compound().cloned()).collect())
+        };
+        // Not while one of the two is being written.
+        let known = lock(&self.mobs).all.remove(&at);
+        let mut list: Vec<Compound> = known.or_else(from_disk).unwrap_or_default();
+        list.extend(lock(&self.mobs).more.remove(&at).unwrap_or_default());
+        list
+    }
+
+    /// Remembers the entities of a chunk until the next [`Self::save_mobs`].
+    pub fn keep_mobs(&self, at: ChunkPos, list: Vec<Compound>) {
+        let mut waiting = lock(&self.mobs);
+        let on_disk = || match &self.disk {
+            Some(d) => lock(&d.entities).contains(at).unwrap_or(true),
+            None => false,
+        };
+        if !list.is_empty() || on_disk() {
+            waiting.all.insert(at, list);
+        } else {
+            waiting.all.remove(&at);
+        }
+    }
+
+    /// Remembers one that went into a chunk whose others are not in memory.
+    pub fn add_mob(&self, at: ChunkPos, mob: Compound) {
+        let mut waiting = lock(&self.mobs);
+        match waiting.all.get_mut(&at) {
+            Some(list) => list.push(mob),
+            None => waiting.more.entry(at).or_default().push(mob),
+        }
+    }
+
+    pub fn save_mobs(&self) -> io::Result<()> {
+        let Some(disk) = &self.disk else {
+            return Ok(());
+        };
+        let more: Vec<ChunkPos> = lock(&self.mobs).more.keys().copied().collect();
+        for at in more {
+            let list = self.load_mobs(at);
+            self.keep_mobs(at, list);
+        }
+        let all: Vec<_> = (lock(&self.mobs).all.iter())
+            .map(|(at, list)| (*at, list.clone()))
+            .collect();
+        for batch in all.chunks(BATCH) {
+            let packed: Vec<_> = (batch.iter())
+                .map(|(at, list)| {
+                    let list: Vec<Tag> = list.iter().cloned().map(Tag::from).collect();
+                    let c = Compound::default()
+                        .with("DataVersion", DATA_VERSION)
+                        .with("Position", vec![at.0, at.1])
+                        .with("Entities", list);
+                    (*at, pack(&c.to_bytes()))
+                })
+                .collect();
+            lock(&disk.entities).write(&packed)?;
+            let mut waiting = lock(&self.mobs);
+            for (at, list) in batch {
+                if waiting.all.get(at) == Some(list) {
+                    waiting.all.remove(at);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ticks since the first morning.
+    pub fn time(&self) -> i64 {
+        let read = || {
+            let c = read_file(&self.disk.as_ref()?.dir.join(CLOCKS)).ok()??;
+            c.compound("data")?.compound(OVERWORLD)?.int("total_ticks")
+        };
+        read().unwrap_or(0)
+    }
+
+    pub fn save_time(&self, time: i64) -> io::Result<()> {
+        let Some(disk) = &self.disk else {
+            return Ok(());
+        };
+        let path = disk.dir.join(CLOCKS);
+        let old = read_file(&path).unwrap_or(None);
+        let data = old.and_then(|c| c.compound("data").cloned());
+        let clock = Compound::default().with("total_ticks", time);
+        let data = data.unwrap_or_default().with(OVERWORLD, clock);
+        write(&path, &data_file(data))
     }
 
     /// What is known about a player.
@@ -421,15 +632,7 @@ impl Save {
     }
 
     pub fn set_spawn(&self, pos: [i32; 3]) -> io::Result<()> {
-        self.change_level(|data| {
-            let spawn = Compound::default()
-                .with("dimension", "minecraft:overworld")
-                .with("pos", pos.to_vec())
-                .with("yaw", 0.0f32)
-                .with("pitch", 0.0f32);
-            data.set("spawn", spawn);
-            data.set("initialized", true);
-        })
+        self.change_level(|data| set_spawn(data, pos))
     }
 
     /// Notes when the world was last used, and how many ticks passed.
@@ -455,7 +658,7 @@ impl Save {
 
     fn list(&self, file: &str, name: &str) -> Vec<Tag> {
         let list = || {
-            let c = read(&self.disk.as_ref()?.dir.join(file));
+            let c = read_file(&self.disk.as_ref()?.dir.join(file));
             let c = c.unwrap_or_else(|e| {
                 tracing::error!("{e}");
                 None
@@ -514,17 +717,21 @@ impl Save {
 
 impl Disk {
     fn player(&self, uuid: u128) -> PathBuf {
-        let h = format!("{uuid:032x}");
-        let name = format!(
-            "{}-{}-{}-{}-{}.dat",
-            &h[..8],
-            &h[8..12],
-            &h[12..16],
-            &h[16..20],
-            &h[20..]
-        );
-        self.dir.join(PLAYERS).join(name)
+        player_file(&self.dir, uuid)
     }
+}
+
+fn player_file(dir: &Path, uuid: u128) -> PathBuf {
+    let h = format!("{uuid:032x}");
+    let name = format!(
+        "{}-{}-{}-{}-{}.dat",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    );
+    dir.join(PLAYERS).join(name)
 }
 
 fn new_level() -> Compound {
@@ -568,8 +775,20 @@ pub mod tests {
 
     /// Every chunk in a folder with region files where things have grown.
     pub fn grown_chunks(dir: &Path) -> Vec<(ChunkPos, Chunk)> {
-        let mut regions = region::Regions::new(dir.to_owned());
         let mut chunks = Vec::new();
+        each_chunk(dir, |at, c| {
+            let status = c.str("Status").unwrap_or_default();
+            let grown = ["features", "initialize_light", "light", "spawn", "full"];
+            if grown.iter().any(|g| status.ends_with(g)) {
+                chunks.push((at, chunk::decode(&c).unwrap()));
+            }
+        });
+        chunks
+    }
+
+    /// Goes through the files of a folder with regions.
+    pub fn each_chunk(dir: &Path, mut with: impl FnMut(ChunkPos, Compound)) {
+        let mut regions = region::Regions::new(dir.to_owned());
         for file in fs::read_dir(dir).unwrap() {
             let name = file.unwrap().file_name().into_string().unwrap();
             let mut parts = name.split('.').skip(1).map_while(|p| p.parse::<i32>().ok());
@@ -578,19 +797,18 @@ pub mod tests {
             };
             for i in 0..1024 {
                 let at = (rx * 32 + i % 32, rz * 32 + i / 32);
-                let Some((kind, data)) = regions.read(at).unwrap() else {
-                    continue;
-                };
-                let data = region::unpack(kind, data).unwrap();
-                let c = Compound::from_bytes(&data).unwrap();
-                let status = c.str("Status").unwrap_or_default();
-                let grown = ["features", "initialize_light", "light", "spawn", "full"];
-                if grown.iter().any(|g| status.ends_with(g)) {
-                    chunks.push((at, chunk::decode(&c).unwrap()));
+                if let Some((kind, data)) = regions.read(at).unwrap() {
+                    let data = region::unpack(kind, data).unwrap();
+                    with(at, Compound::from_bytes(&data).unwrap());
                 }
             }
         }
-        chunks
+    }
+
+    pub fn write_region(dir: &Path, at: ChunkPos, c: &Compound) {
+        fs::create_dir_all(dir).unwrap();
+        let mut regions = region::Regions::new(dir.to_owned());
+        regions.write(&[(at, pack(&c.to_bytes()))]).unwrap();
     }
 
     /// A folder that is gone after the test.
@@ -619,7 +837,7 @@ pub mod tests {
 
     const NEW: Terrain = Terrain {
         seed: -42,
-        flat: false,
+        land: Land::Natural,
         structures: true,
     };
 
@@ -637,7 +855,7 @@ pub mod tests {
 
         let other = Terrain {
             seed: 7,
-            flat: true,
+            land: Land::Flat,
             structures: false,
         };
         let (save, t) = Save::open(dir.path(), other).unwrap();
@@ -685,6 +903,7 @@ pub mod tests {
             rot: [0.0; 2],
             mode: crate::net::play::GameMode::Survival,
             inventory: Default::default(),
+            ender: Vec::new(),
             vitals: Default::default(),
         };
         save.keep_player(5, p.clone());
@@ -722,6 +941,7 @@ pub mod tests {
             rot: [0.0; 2],
             mode: crate::net::play::GameMode::Creative,
             inventory: Default::default(),
+            ender: Vec::new(),
             vitals: Default::default(),
         };
         for i in 0..300 {
@@ -769,6 +989,7 @@ pub mod tests {
                 rot: [90.0, 10.0],
                 mode: crate::net::play::GameMode::Survival,
                 inventory,
+                ender: Vec::new(),
                 vitals: Default::default(),
             };
             world.save().keep_player(0x1234, data);

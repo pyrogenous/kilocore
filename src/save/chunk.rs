@@ -1,15 +1,23 @@
 //! Chunks as the game writes them.
 //!
 //! Light and heightmaps are left out: the game works them out when they are missing.
-//! What Kilocore does not understand (contents of chests, structures, scheduled ticks)
-//! is taken over from the chunk that was saved before.
+//! What Kilocore does not understand (structures, scheduled ticks) is taken over from
+//! the chunk that was saved before; what it does not understand of a block's contents
+//! stays with them in memory.
 
 use super::DATA_VERSION;
 use super::nbt::{Compound, Tag};
-use crate::data::{BlockId, BlockState};
-use crate::world::{Biome, Biomes, Chunk, ChunkPos, MIN_Y, SECTIONS, Section, pack_longs};
+use super::player::{item_tag, read_item};
+use crate::data::{BlockId, BlockState, game};
+use crate::inventory::{ItemStack, Menu};
+use crate::world::generate::{block_named, state_of};
+use crate::world::{
+    Biome, Biomes, BlockPos, Chunk, ChunkPos, Contents, Fire, MIN_Y, SECTIONS, Section, menu_of,
+    pack_longs,
+};
 use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
 
 const FULL: &str = "minecraft:full";
 
@@ -87,29 +95,115 @@ fn biomes_tag(b: &Biomes) -> Compound {
     )
 }
 
+/// Items with the slot each is in.
+pub fn items_tag(items: &[ItemStack]) -> Vec<Tag> {
+    let full = items.iter().enumerate().filter(|(_, s)| !s.is_empty());
+    full.map(|(i, s)| item_tag(*s).with("Slot", i as i8).into())
+        .collect()
+}
+
+pub fn read_items(c: &Compound, name: &str, size: usize) -> Vec<ItemStack> {
+    let mut items = vec![ItemStack::EMPTY; size];
+    for item in c.list(name).unwrap_or_default() {
+        if let Some(item) = item.compound()
+            && let Some(slot) = item.int("Slot")
+            && let Some(s) = items.get_mut((slot as u8) as usize)
+        {
+            *s = read_item(item);
+        }
+    }
+    items
+}
+
+/// The numbers of a furnace, and their names.
+fn fire_fields(f: &mut Fire) -> [(&'static str, &mut u16); 4] {
+    [
+        ("lit_time_remaining", &mut f.left),
+        ("lit_total_time", &mut f.fuel),
+        ("cooking_time_spent", &mut f.done),
+        ("cooking_total_time", &mut f.total),
+    ]
+}
+
+fn contents_tag(p: BlockPos, kind: u16, menu: Option<Menu>, contents: &Contents) -> Tag {
+    let mut c = match &contents.other {
+        Some(other) => Compound::clone(other),
+        None => Compound::default(),
+    };
+    let name = game::block_entity_name(kind);
+    c.set("id", format!("minecraft:{name}"));
+    c.set("x", p.x);
+    c.set("y", p.y);
+    c.set("z", p.z);
+    c.set("keepPacked", false);
+    if menu.is_some() {
+        c.set("Items", items_tag(&contents.items));
+    }
+    if let Some(Menu::Furnace(_)) = menu {
+        let mut fire = contents.fire;
+        for (name, v) in fire_fields(&mut fire) {
+            c.set(name, *v as i16);
+        }
+    }
+    c.into()
+}
+
+fn read_contents(c: &Compound, chunk: &Chunk) -> Option<(BlockPos, Contents)> {
+    let [x, y, z] = ["x", "y", "z"].map(|n| c.int(n).and_then(|v| i32::try_from(v).ok()));
+    let p = BlockPos::new(x?, y?, z?);
+    let block = chunk.get((p.x & 15) as usize, p.y, (p.z & 15) as usize);
+    let kind = block.block().entity()?;
+    let id = c.str("id").unwrap_or_default();
+    let id = id.strip_prefix("minecraft:").unwrap_or(id);
+    // One that belongs to another block is left over from something.
+    if id != game::block_entity_name(kind) {
+        return None;
+    }
+    contents_of(c, block.block()).map(|contents| (p, contents))
+}
+
+/// What a block holds, as the game writes it. `None` if that is nothing.
+pub fn contents_of(c: &Compound, block: BlockId) -> Option<Contents> {
+    let menu = menu_of(block);
+    let mut other = c.clone();
+    for name in ["id", "x", "y", "z", "keepPacked"] {
+        other.remove(name);
+    }
+    let mut contents = Contents::default();
+    if let Some(menu) = menu {
+        contents.items = read_items(c, "Items", menu.size());
+        other.remove("Items");
+        for (name, v) in fire_fields(&mut contents.fire) {
+            *v = c.int(name).unwrap_or(0).clamp(0, i16::MAX as i64) as u16;
+            other.remove(name);
+        }
+    }
+    if other.iter().next().is_some() {
+        contents.other = Some(Arc::new(other));
+    }
+    (!contents.is_empty()).then_some(contents)
+}
+
+/// Every block that the game wants an entry for, whether it holds something or not.
+fn block_entities(chunk: &Chunk, (x, z): ChunkPos) -> Vec<Tag> {
+    let mut out = Vec::new();
+    chunk.with_entities(|x0, y, z0, state| {
+        let p = BlockPos::new(x * 16 + x0 as i32, y, z * 16 + z0 as i32);
+        let none = Contents::default();
+        let contents = chunk.contents(p).map_or(&none, |c| c);
+        if let Some(kind) = state.block().entity() {
+            out.push(contents_tag(p, kind, menu_of(state.block()), contents));
+        }
+    });
+    out
+}
+
 /// The chunk for a file. `old` is what the file had.
 pub fn encode(chunk: &Chunk, (x, z): ChunkPos, old: Option<Compound>, time: i64) -> Compound {
-    let mut out = old.filter(is_full).unwrap_or_else(|| {
-        Compound::default()
-            .with("InhabitedTime", 0i64)
-            .with("block_entities", Vec::<Tag>::new())
-    });
-    if let Some(list) = out.list("block_entities").map(<[Tag]>::to_vec) {
-        // Those of blocks that were replaced are gone.
-        let old = decode(&out).ok();
-        let same_block = |t: &Tag| {
-            let c = t.compound()?;
-            let [x, y, z] = ["x", "y", "z"].map(|n| c.int(n));
-            let (x, y, z) = ((x? & 15) as usize, y? as i32, (z? & 15) as usize);
-            let was = old.as_ref()?.get(x, y, z);
-            Some(was.block() == chunk.get(x, y, z).block())
-        };
-        let left: Vec<Tag> = list
-            .into_iter()
-            .filter(|t| same_block(t).unwrap_or(false))
-            .collect();
-        out.set("block_entities", left);
-    }
+    let mut out = old
+        .filter(is_full)
+        .unwrap_or_else(|| Compound::default().with("InhabitedTime", 0i64));
+    out.set("block_entities", block_entities(chunk, (x, z)));
     out.set("DataVersion", DATA_VERSION);
     out.set("xPos", x);
     out.set("zPos", z);
@@ -161,21 +255,25 @@ fn indices(data: Option<&Tag>, palette: usize, bits: usize, n: usize) -> io::Res
 
 fn read_state(t: &Tag) -> Option<BlockState> {
     let c = t.compound();
-    let name = t.str().or_else(|| c?.str("id"))?;
-    let Some(block) = BlockId::by_name(name) else {
+    let name = t
+        .str()
+        .or_else(|| c?.str("id").or_else(|| c?.str("Name")))?;
+    if let Some(state) = c.and_then(state_of) {
+        return Some(state);
+    }
+    let Some(block) = block_named(name) else {
         tracing::warn!("a saved chunk has the unknown block {name}; it is shown as air");
         return Some(BlockState::AIR);
     };
-    let properties = c.and_then(|c| c.compound("properties"));
-    let properties = properties.into_iter().flat_map(|p| p.iter());
-    let properties = properties.filter_map(|(n, v)| Some((n, v.str()?)));
-    Some(BlockState::named(block, properties))
+    Some(block.state())
 }
 
 pub fn decode(c: &Compound) -> io::Result<Chunk> {
     let mut chunk = Chunk {
         sections: [Section::AIR; SECTIONS],
         biomes: [const { Biomes::Uniform(Biome::PLAINS) }; SECTIONS],
+        contents: Vec::new(),
+        settlers: Vec::new(),
     };
     let list = c.list("sections").ok_or_else(|| invalid("no sections"))?;
     for section in list.iter().filter_map(Tag::compound) {
@@ -213,13 +311,21 @@ pub fn decode(c: &Compound) -> io::Result<Chunk> {
             chunk.biomes[i] = cells.into();
         }
     }
+    let list = c.list("block_entities").unwrap_or_default();
+    for (p, contents) in list
+        .iter()
+        .filter_map(|t| read_contents(t.compound()?, &chunk))
+        .collect::<Vec<_>>()
+    {
+        chunk.set_contents(p, Some(contents));
+    }
     Ok(chunk)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::block;
+    use crate::data::{block, item};
     use crate::world::generate::{Flat, Hills, WorldGenerator};
 
     fn round_trip(chunk: &Chunk) -> Chunk {
@@ -251,20 +357,46 @@ mod tests {
         let mut chunk = Flat.generate(0, 0);
         chunk.set(1, 0, 2, block::CHEST.state());
         chunk.set(3, 0, 2, block::CHEST.state());
-        let chest = |x: i32| {
-            Tag::from(
-                Compound::default()
-                    .with("x", 48 + x)
-                    .with("y", 0)
-                    .with("z", -62)
-                    .with("id", "minecraft:chest"),
-            )
+        chunk.set(5, 0, 2, block::OAK_SIGN.state());
+        let old = encode(&chunk, (3, -4), None, 5).with("structures", "x");
+        let (chest, gone, sign) = (
+            BlockPos::new(49, 0, -62),
+            BlockPos::new(51, 0, -62),
+            BlockPos::new(53, 0, -62),
+        );
+        let text = Compound::default().with("front_text", "hello");
+        for p in [chest, gone] {
+            let mut items = vec![ItemStack::EMPTY; 27];
+            items[20] = ItemStack::new(item::DIRT, 7);
+            let lock = Compound::default().with("lock", "key");
+            let new = Contents {
+                items,
+                other: Some(Arc::new(lock)),
+                ..Default::default()
+            };
+            chunk.set_contents(p, Some(new));
+        }
+        let new = Contents {
+            other: Some(Arc::new(text)),
+            ..Default::default()
         };
-        let mut old = encode(&chunk, (3, -4), None, 5).with("structures", "x");
-        old.set("block_entities", vec![chest(1), chest(3)]);
+        chunk.set_contents(sign, Some(new));
+        let mut old = encode(&chunk, (3, -4), Some(old), 5);
+        let mut chunk = decode(&old).unwrap();
+        assert_eq!(chunk.contents.len(), 3);
         chunk.set(3, 0, 2, BlockState::AIR);
         let new = encode(&chunk, (3, -4), Some(old.clone()), 6);
-        assert_eq!(new.list("block_entities"), Some(&[chest(1)][..]));
+        let list = new.list("block_entities").unwrap();
+        let list: Vec<_> = list.iter().filter_map(Tag::compound).collect();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].str("id"), Some("minecraft:chest"));
+        assert_eq!(
+            (list[0].int("x"), list[0].str("lock")),
+            (Some(49), Some("key"))
+        );
+        let items = list[0].list("Items").unwrap();
+        assert_eq!(items[0].compound().unwrap().int("Slot"), Some(20));
+        assert_eq!(list[1].str("front_text"), Some("hello"));
         assert_eq!(new.str("structures"), Some("x"));
         assert_eq!(new.int("LastUpdate"), Some(6));
         // Nothing of a chunk that was never finished.

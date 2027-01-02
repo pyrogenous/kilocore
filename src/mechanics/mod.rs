@@ -2,12 +2,16 @@
 //! to the player.
 //!
 //! Every file adds to [`Hub`], which owns the state, so a rule can change blocks, items
-//! and players without locks or messages. Combat, crafting, redstone, weather and more
-//! commands will be further files here.
+//! and players without locks or messages. Redstone, weather and more commands will be
+//! further files here.
 
+mod combat;
 mod dig;
+mod machines;
+mod mobs;
 mod place;
 pub mod survival;
+mod windows;
 
 use crate::data::{BlockState, ItemId};
 use crate::inventory::{Inventory, ItemStack};
@@ -15,9 +19,11 @@ use crate::net::game::{self, Action};
 use crate::net::play::{self as pkt, GameMode};
 use crate::players::Hub;
 use crate::world::{BlockPos, World};
+use combat::Raised;
 use dig::Dig;
 use survival::Meal;
 pub use survival::Vitals;
+use windows::Window;
 
 /// Ticks before a thrown item can be picked up, by its owner too.
 const THROW_DELAY: u8 = 40;
@@ -40,6 +46,15 @@ pub struct State {
     throws_until: u32,
     /// Equipment the others were last told about.
     shown: [ItemStack; 6],
+    /// What they keep in ender chests; empty if nothing.
+    pub ender: Vec<ItemStack>,
+    pub window: Option<Window>,
+    last_window: u8,
+    /// The tick of the last blow, or whatever else makes the next one weaker.
+    swung: u32,
+    raised: Option<Raised>,
+    /// The tick and damage of the last hit that counted.
+    hit: (u32, f32),
 }
 
 impl State {
@@ -54,6 +69,12 @@ impl State {
             sprinting: false,
             throws_until: 0,
             shown: Default::default(),
+            ender: Vec::new(),
+            window: None,
+            last_window: 0,
+            swung: 0,
+            raised: None,
+            hit: (0, 0.0),
         }
     }
 
@@ -78,7 +99,7 @@ fn direction(yaw: f32, pitch: f32) -> [f32; 3] {
 
 /// Whether a block is close enough to touch, with the block of tolerance that vanilla
 /// allows for delay.
-fn in_reach(eye: [f64; 3], pos: BlockPos, mode: GameMode) -> bool {
+pub fn in_reach(eye: [f64; 3], pos: BlockPos, mode: GameMode) -> bool {
     let reach = if mode == GameMode::Creative { 5.0 } else { 4.5 } + 1.0;
     let corner = [pos.x, pos.y, pos.z].map(f64::from);
     let distance = (0..3).map(|i| {
@@ -115,15 +136,21 @@ impl Hub {
         let s = &mut e.state;
         s.vitals.forget_sent();
         let (mode, inv) = (s.mode, &s.inventory);
+        let recipes = self.features.crafting || self.features.containers;
         let level = game::ENTITY_OPERATOR_0 + if e.handle.is_operator() { 2 } else { 0 };
         let frame = self
             .enc
             .add(|b| game::abilities(b, v, mode))
             .add(|b| game::entity_event(b, v, id, level))
             .add(|b| game::select_slot(b, v, inv.selected()))
-            .add(|b| game::inventory(b, v, inv.slots(), inv.carried()))
+            .add(|b| game::window_items(b, v, 0, inv.slots(), inv.carried()))
             .finish();
         e.handle.outbox.push(frame);
+        if recipes {
+            let frame = self.enc.add(|b| game::recipe_items(b, v)).finish();
+            e.handle.outbox.push(frame);
+        }
+        self.send_time(i);
         self.sync(i);
     }
 
@@ -136,14 +163,23 @@ impl Hub {
             return;
         }
         let creative = state.mode == GameMode::Creative;
+        let v = self.entries[i].version();
+        let state = &mut self.entries[i].state;
         match action {
             Action::Dig { step, pos, seq } => self.dig(i, step, pos, seq),
             Action::UseOn(u) => self.use_on(i, u),
             Action::Use { off, seq } => {
-                self.start_eating(i, off);
+                if !self.raise(i, off) {
+                    self.start_eating(i, off);
+                }
                 self.acknowledge(i, seq);
             }
-            Action::Release => state.meal = None,
+            Action::Release => {
+                state.meal = None;
+                self.lower(i, true);
+            }
+            Action::Attack(id) => self.attack(i, id),
+            Action::Interact { id, off } => self.treat(i, id, off),
             Action::Drop { all } => {
                 if state.mode != GameMode::Spectator {
                     let hand = state.inventory.hand(false);
@@ -160,17 +196,26 @@ impl Hub {
                 if state.mode != GameMode::Spectator {
                     state.inventory.swap_hands();
                 }
+                self.lower(i, false);
             }
             Action::Select(slot) => {
                 state.meal = None;
+                state.swung = self.ticks;
                 state.inventory.select(slot);
+                self.lower(i, false);
             }
             Action::Click(c) => {
-                if c.window == 0 && state.mode != GameMode::Spectator {
-                    let (thrown, wrong) = state.inventory.click(&c, creative);
-                    self.throw(i, thrown);
-                    if wrong {
+                if c.window != 0 {
+                    self.click_window(i, &c);
+                } else if state.mode != GameMode::Spectator && state.window.is_none() {
+                    let crafts = self.features.crafting;
+                    let done = state.inventory.click(&c, None, creative, crafts);
+                    self.throw(i, done.thrown);
+                    if done.wrong {
                         self.send_inventory(i);
+                    } else if let Some((slot, s)) = done.result {
+                        self.enc.add(|b| game::set_slot(b, v, 0, slot, s));
+                        self.entries[i].handle.outbox.push(self.enc.finish());
                     }
                 }
             }
@@ -184,6 +229,7 @@ impl Hub {
                 Err(_) => {}
             },
             Action::Creative { .. } => self.send_inventory(i),
+            Action::CloseWindow if state.window.is_some() => self.close_window(i),
             Action::CloseWindow => {
                 let loose = state.inventory.close();
                 self.throw(i, loose);
@@ -197,6 +243,7 @@ impl Hub {
                 }
             }
             Action::Swing { off } => {
+                state.swung = self.ticks;
                 let id = self.entries[i].handle.entity_id;
                 self.show_player(i, |enc, v| enc.add(|b| game::swing(b, v, id, off)).finish());
             }
@@ -230,7 +277,7 @@ impl Hub {
         let v = e.version();
         if e.state.inventory.is_dirty() {
             for (slot, s) in e.state.inventory.take_dirty() {
-                self.enc.add(|b| game::set_slot(b, v, slot, s));
+                self.enc.add(|b| game::set_slot(b, v, 0, slot, s));
             }
             e.handle.outbox.push(self.enc.finish());
         }
@@ -260,16 +307,17 @@ impl Hub {
         let (v, inv) = (e.version(), &e.state.inventory);
         let frame = self
             .enc
-            .add(|b| game::inventory(b, v, inv.slots(), inv.carried()))
+            .add(|b| game::window_items(b, v, 0, inv.slots(), inv.carried()))
             .finish();
         e.handle.outbox.push(frame);
     }
 
     pub fn set_mode(&mut self, i: usize, mode: GameMode) {
-        let e = &mut self.entries[i];
-        if e.state.mode == mode {
+        if self.entries[i].state.mode == mode {
             return;
         }
+        self.shut_window(i);
+        let e = &mut self.entries[i];
         e.state.mode = mode;
         e.state.dig = None;
         e.state.meal = None;
@@ -329,6 +377,13 @@ impl Hub {
     fn throw(&mut self, i: usize, items: impl IntoIterator<Item = ItemStack>) {
         let mut items: Vec<_> = items.into_iter().filter(|s| !s.is_empty()).collect();
         let s = &mut self.entries[i].state;
+        if !self.features.item_drops && !items.is_empty() {
+            // Nothing can lie on the ground, so nothing leaves the inventory.
+            if s.mode != GameMode::Creative {
+                items.iter_mut().for_each(|item| s.inventory.add(item));
+            }
+            return self.send_inventory(i);
+        }
         if s.mode == GameMode::Creative && !items.is_empty() {
             let until = s.throws_until.max(self.ticks) + THROW_TICKS;
             if until > self.ticks + FREE_THROWS * THROW_TICKS {
@@ -387,7 +442,11 @@ impl Hub {
     }
 
     /// Changes one block for everyone who sees it.
-    fn change(&mut self, pos: BlockPos, state: BlockState) {
+    pub fn change(&mut self, pos: BlockPos, state: BlockState) {
+        let was = self.world.block(pos);
+        if was.block() != state.block() && was.block().entity().is_some() {
+            self.spill(pos, was);
+        }
         if self.world.set(pos, state).is_none_or(|old| old == state) {
             return;
         }

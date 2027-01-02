@@ -2,7 +2,9 @@ mod config;
 mod console;
 mod data;
 mod entities;
+mod extras;
 mod http;
+mod import;
 mod inventory;
 mod login;
 mod mechanics;
@@ -33,6 +35,7 @@ fn main() -> std::process::ExitCode {
     update::cleanup_previous();
     let result = match parse_args() {
         Command::Serve(config_path) => start(config_path, started),
+        Command::Import { from, config } => import_world(from, config),
         Command::Update(opts) => update::run(opts).map_err(|e| e.to_string().into()),
     };
     match result {
@@ -50,11 +53,15 @@ usage: kilocore [--config <path>]             run the server (default config: se
                                               install the latest release after asking;
                                               --check only reports, --yes skips the question,
                                               --pre includes pre-releases
+       kilocore import <folder> [--config <path>]
+                                              copy a world of Minecraft 1.18 or newer into the
+                                              folder that the config names
        kilocore --version
 log level: KILOCORE_LOG=debug";
 
 enum Command {
     Serve(PathBuf),
+    Import { from: PathBuf, config: PathBuf },
     Update(update::Options),
 }
 
@@ -77,6 +84,14 @@ fn parse_args() -> Command {
         }
         return Command::Update(opts);
     }
+    let mut from = None;
+    if args.peek().map(String::as_str) == Some("import") {
+        args.next();
+        from = args.next_if(|a| !a.starts_with('-')).map(PathBuf::from);
+        if from.is_none() {
+            usage_error("import needs the folder of a world");
+        }
+    }
     let mut path = PathBuf::from("server.toml");
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -95,7 +110,17 @@ fn parse_args() -> Command {
             other => usage_error(other),
         }
     }
-    Command::Serve(path)
+    match from {
+        Some(from) => Command::Import { from, config: path },
+        None => Command::Serve(path),
+    }
+}
+
+fn import_world(from: PathBuf, config: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = config::Config::load_or_create(&config)
+        .map_err(|e| format!("config {}: {e}", config.display()))?;
+    import::command(&from, &cfg.world.folder)
+        .map_err(|e| format!("cannot import {}: {e}", from.display()).into())
 }
 
 fn usage_error(arg: &str) -> ! {

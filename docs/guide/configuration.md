@@ -87,6 +87,15 @@ What players find when they join. See [The world](./world).
 | `keep_alive_interval_ms` | `10000` | How often the server checks that a player is still there. |
 | `keep_alive_timeout_ms` | `30000` | A player who does not answer within this time is disconnected. |
 
+## `[features]` {#features}
+
+What the server does. [Features](./features) explains every switch.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `preset` | `"vanilla"` | `vanilla` switches everything on, `lobby` everything off but chat. |
+| `building`, `item_drops`, `hunger`, `damage`, `pvp`, `crafting`, `containers`, `animals`, `monsters`, `day_night`, `structures`, `caves`, `ores`, `plants`, `chat` | from the preset | `true` or `false` for one part. Goes over the preset. |
+
 ## `[update]` {#update}
 
 How the server looks for new versions. See [Updates](./updates).
@@ -109,4 +118,4 @@ ERROR config server.toml: TOML parse error at line 57, column 13
 unknown variant `god`, expected one of `survival`, `creative`, `adventure`, `spectator`
 ```
 
-Misspelled settings are reported the same way, so a typo is never silently ignored. You can leave out the whole `[world]` or `[update]` section, or any setting in them, to use the defaults. In the other sections, keep every setting the server wrote.
+Misspelled settings are reported the same way, so a typo is never silently ignored. You can leave out the whole `[world]`, `[features]` or `[update]` section, or any setting in them, to use the defaults. In the other sections, keep every setting the server wrote.
