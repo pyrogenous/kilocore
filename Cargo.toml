@@ -1,6 +1,6 @@
 [package]
 name = "kilocore"
-version = "1.0.0-alpha.3"
+version = "1.0.0-alpha.4"
 edition = "2024"
 description = "A from-scratch Minecraft: Java Edition server focused on low resource usage"
 license = "MIT"
